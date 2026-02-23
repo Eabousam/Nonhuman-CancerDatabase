@@ -1,0 +1,2267 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+
+
+# Libraries
+
+```{r}
+library(tidyverse)  
+library(readxl)   
+library(forcats)       
+library(tidytext)
+
+# 3. Visualization
+library(ggplot2)    
+library(ggrepel)       
+library(ggExtra)       
+library(RColorBrewer)  
+library(wesanderson)   
+library(ggsci)         
+library(patchwork)     
+library(cowplot)      
+library(ggfortify)    
+library(pheatmap)      
+library(gplots)        
+
+# 4. Data reshaping / statistics
+library(reshape2)      
+library(boot)          
+library(matrixStats)   
+library(vegan)         
+library(visdat)        
+library(scales) 
+library(visdat)
+```
+
+# Add the new tax grouping
+```{r}
+
+# Tax grouping 1 > case studies enriched
+
+# Tax grouping second column
+alt_taxa_data_20 <- read.csv("Downloads/alt_groups_output20.csv", 
+                      stringsAsFactors = FALSE, header = TRUE, sep = "\t")
+
+alt_taxa_data_10 <- read.csv("Downloads/alt_groups_output10.csv", 
+                      stringsAsFactors = FALSE, header = TRUE, sep = "\t")
+
+
+# Add the second tax classification
+
+# Helper function to build a species → group lookup from alt taxa files
+build_alt_lookup <- function(path) {
+  alt_data <- read.delim(path, stringsAsFactors = FALSE, header = TRUE, sep = "\t") %>%
+    mutate(species = as.character(species)) %>%
+    separate_rows(species, sep = ",") %>%
+    mutate(species = str_trim(species)) %>%
+    filter(species != "")
+  
+  # Check: each species should map to only one group
+  check_multi <- alt_data %>%
+    dplyr::count(species, name) %>%
+    dplyr::count(species) %>%
+    filter(n > 1)
+  
+  if (nrow(check_multi) > 0) {
+    warning("Some species map to multiple groups in ", path, 
+            ". These will cause ambiguity.")
+  }
+  
+  # Build lookup (species → group name)
+  setNames(alt_data$name, alt_data$species)
+}
+
+# Build both lookups
+alt_lookup20 <- build_alt_lookup("Downloads/alt_groups_output20.csv")
+alt_lookup10 <- build_alt_lookup("Downloads/alt_groups_output10.csv")
+
+# Function to assign rows to one alt group
+assign_alt_group <- function(id_vec, lookup) {
+  if (length(id_vec) == 0) return("Unassigned")
+  matched <- lookup[id_vec]
+  matched <- matched[!is.na(matched)]
+  matched <- unique(matched)
+  if (length(matched) == 0) return("Unassigned")
+  if (length(matched) > 1) {
+    # Flag unexpected multiple matches
+    return(paste("Conflict:", paste(matched, collapse = "|")))
+  }
+  matched
+}
+
+# Apply to your dataframe
+final_cancer_types_df <- final_cancer_types_df %>%
+  mutate(ids = str_extract_all(as.character(NCBI_vector), "\\d+")) %>%
+  mutate(
+    tax_group_alt20 = map_chr(ids, ~ assign_alt_group(.x, alt_lookup20)),
+    tax_group_alt10 = map_chr(ids, ~ assign_alt_group(.x, alt_lookup10))
+  ) %>%
+  select(-ids)
+
+
+write.csv(final_cancer_types_df, "Downloads/cancer_origin_with_taxgr.csv", row.names = FALSE)
+
+```
+
+# READ SUBMISSION DATA WITH TAX10 GROUPING
+```{r}
+final_cancer_types_df = read.csv("cancer_origin_with_taxgr.csv")
+
+```
+
+
+
+# Check missingness 
+```{R}
+
+propmiss <- function(dataframe) {
+  m <- sapply(dataframe, function(x) {
+      data.frame(
+        nmiss=sum(is.na(x)),
+        n=length(x),
+        propmiss=sum(is.na(x))/length(x))
+  })
+  d <- data.frame(t(m))
+  d <- sapply(d, unlist)
+  d <- as.data.frame (d)
+  d$variable <- row.names (d)
+  row.names(d) <- NULL
+  d <- cbind(d[ncol(d)], d[-ncol(d)])
+  return(d[order(d$propmiss),])
+}
+
+propmiss(final_cancer_types_df)
+# missigness expected in case report studies
+
+```
+
+
+
+
+
+#### Counting studies
+
+```{r}
+# Build a study signature (string with author, title, year)
+df_studies <- final_cancer_types_df %>%
+  mutate(
+    study_signature = paste0(
+      tolower(trimws(Author)), "_",
+      tolower(trimws(Titles)), "_",
+      Year
+    )
+  )
+
+# Summarise to unique studies with flags
+study_flags <- df_studies %>%
+  group_by(study_signature) %>%
+  summarise(
+    has_prevalence = any(Prevalence_study == 1, na.rm = TRUE),
+    has_case       = any(Case_report == 1, na.rm = TRUE),
+    n_rows         = n(),
+    .groups = "drop"
+  )
+
+
+problem_studies <- df_studies %>%
+  filter(study_signature %in% both_flags$study_signature) %>%
+  select(Author, Titles, Year, Prevalence_study, Case_report)
+
+problem_studies
+# Unique counts
+unique_prevalence <- sum(study_flags$has_prevalence)
+unique_case       <- sum(study_flags$has_case)
+
+unique_prevalence
+unique_case
+
+#  any studies are marked both case + prevalence
+both_flags <- study_flags %>%
+  filter(has_prevalence & has_case)
+both_flags
+
+# Unique total
+unique_total <- nrow(study_flags %>% filter(has_prevalence | has_case))
+
+
+# Unique counts
+unique_counts <- final_cancer_types_df %>%
+  distinct(Titles,Author, .keep_all = TRUE) %>%
+  summarise(
+    unique_prevalence_study = sum(Prevalence_study == 1, na.rm = TRUE),
+    unique_case_report      = sum(Case_report == 1, na.rm = TRUE)
+  )
+
+# species
+
+# Count unique species and total individuals
+species_individuals_summary <- final_cancer_types_df %>%
+  summarise(
+    n_species = n_distinct(Common_Name),
+    total_individuals = sum(Individuals_Observed, na.rm = T)
+  )
+
+species_individuals_summary
+
+# 1. Number of unique species
+n_species <- final_cancer_types_df %>%
+  filter(!is.na(Common_Name)) %>%
+  summarise(n_species = n_distinct(Common_Name)) %>%
+  pull(n_species)
+
+# 2. Total number of individuals (only prevalence studies)
+total_individuals <- final_cancer_types_df %>%
+  filter(Prevalence_study == 1) %>%
+  summarise(total_individuals = sum(Individuals_Observed, na.rm = TRUE)) %>%
+  pull(total_individuals)
+
+# 3. Number of unique prevalence studies
+n_prevalence_studies <- final_cancer_types_df %>%
+  filter(Prevalence_study == 1) %>%
+  distinct(Author, Titles, Year) %>%
+  nrow()
+
+# 4. Number of unique case report studies
+n_case_studies <- final_cancer_types_df %>%
+  filter(Case_report == 1) %>%
+  distinct(Author, Titles, Year) %>%
+  nrow()
+
+# Combine results into one tibble
+summary_stats <- tibble(
+  n_species = n_species,
+  total_individuals = total_individuals,
+  prevalence_studies = n_prevalence_studies,
+  case_studies = n_case_studies
+)
+
+
+#
+clade_summary <- final_cancer_types_df %>%
+  distinct(Titles, Author, .keep_all = TRUE) %>%
+  group_by(Clade) %>%
+  summarise(
+    n_species = n_distinct(Common_Name, na.rm = TRUE),
+    total_individuals = sum(Individuals_Observed, na.rm = TRUE),
+    prevalence_studies = sum(Prevalence_study == 1, na.rm = TRUE),
+    case_studies = sum(Case_report == 1, na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    species_frac = n_species / sum(n_species, na.rm = TRUE),
+    individuals_frac = total_individuals / sum(total_individuals, na.rm = TRUE),
+    prevalence_frac = prevalence_studies / sum(prevalence_studies, na.rm = TRUE),
+    case_frac = case_studies / sum(case_studies, na.rm = TRUE)
+  ) %>%
+  arrange(desc(individuals_frac))
+summary_stats
+```
+
+
+## Figure 1A
+
+```{r}
+
+# Study data for case report and prev data
+study_summary_unique <- data.frame(
+  Study_Type = c("Case Report", "Prevalence Report"),
+  Count = c(223, 48)
+)
+
+
+prop_data_dynamic_unique <- study_summary_unique %>%
+  mutate(
+    Total_Studies = sum(Count),
+    Proportion = Count / Total_Studies,
+    Percentage = scales::percent(Proportion, accuracy = 0.1)
+  )
+
+# Calculate positions for label placement
+pie_data_unique <- prop_data_dynamic_unique %>%
+  arrange(desc(Study_Type)) %>%
+  mutate(
+    prop = Proportion / sum(Proportion),
+    cumsum = cumsum(prop),
+    pos = cumsum - prop / 2,
+    angle = 2 * pi * pos,
+    x = sin(angle),
+    y = cos(angle)
+  )
+# Print the plot (optional)
+
+pie_study_type_unique <- ggplot(prop_data_dynamic_unique, aes(x = "", y = Proportion, fill = Study_Type)) +
+  geom_bar(stat = "identity", width = 1, color = "white") +
+  coord_polar(theta = "y", start = 0) +
+
+  # Add external labels with arrows
+  geom_label_repel(
+    data = pie_data_unique,
+    aes(x = 1.2, y = pos, label = Percentage, fill = Study_Type),
+    color = "white",
+    size = 4.5,
+    show.legend = FALSE,
+    force = 2,
+    nudge_x = 0.35,
+    segment.size = 0.5,
+    segment.color = "black",
+    min.segment.length = 0,
+    direction = "both",
+    box.padding = 0.35,
+    point.padding = 0.5
+  ) +
+
+  scale_fill_manual(
+    values = c("Prevalence Report" = "#8C8C8C", # lighter gray
+                 "Case Report" = "#404040")      # darker gray
+  ) +
+  labs(
+    fill = "Unique Study Type",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 14),
+    legend.position = "right",
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 11)
+  )
+print(pie_study_type_unique)
+```
+
+
+## Figure 1B
+
+
+```{r}
+# add clade colors
+clade_colors <- c(
+  Fish = "darkblue",
+  Amphibian = "#e7298a",
+  Reptile = "darkred",
+  Bird = "#d95f02",
+  Mammal = "#1b9e77",
+  Invertebrates = "#CD853F"
+)
+
+# Calculate counts and proportions per clade based on UNIQUE STUDIES
+clade_counts_unique <- final_cancer_types_df %>%
+  filter(
+    !is.na(Clade) & Clade != "",                                 
+    !(is.na(Prevalence_study) & is.na(Case_report))
+  ) %>%
+  distinct(Author, Year, Titles, Clade) %>% # Get unique studies per clade
+  dplyr::count(Clade, name = "Count") %>%
+  mutate(
+    Total_Clade_Studies = sum(Count),
+    Proportion = Count / Total_Clade_Studies,
+    Percentage = percent(Proportion, accuracy = 0.1)
+  )
+
+clade_counts_unique$Clade <- factor(clade_counts_unique$Clade, levels = c("Fish", "Amphibian", "Reptile", "Bird", "Mammal", "Invertebrates"))
+
+# Calculate positions for labels with proper coordinates based on UNIQUE studies
+pie_data_unique_clade <- clade_counts_unique %>%
+  arrange(desc(Clade)) %>%
+  mutate(
+    prop = Proportion/sum(Proportion),
+    cumsum = cumsum(prop),
+    pos = cumsum - prop/2,
+    # Convert to Cartesian coordinates for label positioning
+    x = sin(2*pi*pos),   # x coordinate on unit circle
+    y = cos(2*pi*pos)    # y coordinate on unit circle
+  )
+
+# Create pie chart with arrows pointing to correct slices - using UNIQUE study counts
+pie_clade_unique <- ggplot(pie_data_unique_clade, aes(x = "", y = Proportion, fill = Clade)) +
+  geom_bar(stat = "identity", width = 1, color = "white") +
+  coord_polar("y", start = 0) +
+
+  # Remove inner text labels
+  # geom_text(aes(label = Percentage), position = position_stack(vjust = 0.5), color = "white", size = 3) +
+
+  # Add external labels with arrows - now with both x and y coordinates
+  geom_label_repel(
+    data = pie_data_unique_clade,
+    aes(x = 1.1, y = pos, label = Percentage, fill = Clade),
+    color = "white",
+    size = 4,
+    show.legend = FALSE,
+    force = 3,
+    nudge_x = 0.5,
+    segment.size = 0.5,
+    segment.color = "black",
+    min.segment.length = 0,
+    direction = "both",
+    box.padding = 0.35,
+    point.padding = 0.5
+  ) +
+
+  scale_fill_manual(values = clade_colors) +
+  labs(
+    fill = "Clade",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    legend.title = element_text(size = 11),
+    legend.text = element_text(size = 11),
+    legend.position = "right",
+    plot.margin = margin(10, 10, 10, 20),
+    aspect.ratio = 1
+  )
+
+```
+
+
+## Figure 1E
+
+
+```{r}
+
+# Define the desired clade order
+clade_order <- c("Fish", "Amphibian", "Reptile", "Bird", "Mammal")
+
+# Filter and prepare the data
+summary_df2 <- final_cancer_types_df %>%
+  mutate(
+    Clade = ifelse(Taxonomic_Group == "Feliformia", "Mammal", Clade),
+    Clade = factor(Clade, levels = clade_order)  # Convert Clade to factor with specified order
+  ) %>%
+  filter(
+    Prevalence_study == 1,
+    !is.na(Species_Specific_Cancer),
+    !is.na(Individuals_Observed),
+    !is.na(Taxonomic_Group)
+  )
+
+# Create ordered Taxonomic_Group levels by Clade - keeping first occurrence
+ordered_taxa <- summary_df2 %>%
+  distinct(Taxonomic_Group, .keep_all = TRUE) %>%  # Keep first occurrence of each Taxonomic_Group
+  arrange(factor(Clade, levels = clade_order), Taxonomic_Group) %>%
+  pull(Taxonomic_Group)
+table(final_cancer_types_df$Taxonomic_Group)
+# Apply the ordering to the factor
+summary_df2 <- summary_df2 %>%
+  mutate(Taxonomic_Group = factor(Taxonomic_Group, levels = ordered_taxa))
+# Plot
+Figure1_E <- ggplot(
+  summary_df2,
+  aes(
+    x = Taxonomic_Group,
+    y = (as.numeric(Species_Specific_Cancer) / as.numeric(Individuals_Observed)) * 100,
+    color = Clade,
+    fill = Clade
+  )
+) + 
+  geom_boxplot(alpha = 0.5, outlier.shape = NA) +
+  geom_jitter(width = 0.2, height = 0, alpha = 0.7) +
+  scale_color_manual(values = clade_colors, drop = FALSE) +  # Add drop = FALSE to keep all levels
+  scale_fill_manual(values = clade_colors, drop = FALSE) +   # Add drop = FALSE to keep all levels
+  scale_y_continuous(labels = scales::percent_format(scale = 1), limits = c(0, 100)) +
+  labs(
+    x = "Taxonomic Group",
+    y = "Cancer Prevalence (%)",
+    color = "Clade",
+    fill = "Clade"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.y = element_text(size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    legend.position = "top",
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 11),
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_line(color = "gray95")
+  )
+
+
+# New Figure 1C without the tax groups in x axis
+
+# Define the desired clade order
+clade_order <- c("Fish", "Amphibian", "Reptile", "Bird", "Mammal")
+
+# Filter and prepare the data
+summary_df2 <- final_cancer_types_df %>%
+  mutate(
+    # Make sure Clade is labeled correctly
+    Clade = ifelse(Taxonomic_Group == "Feliformia", "Mammal", Clade),
+    Clade = factor(Clade, levels = clade_order)
+  ) %>%
+  filter(
+    Prevalence_study == 1,
+    !is.na(Species_Specific_Cancer),
+    !is.na(Individuals_Observed),
+    !is.na(Clade)   # filter on Clade, not Taxonomic_Group
+  )
+
+# Plot by Clade (not Taxonomic_Group)
+Figure1_E <- ggplot(
+  summary_df2,
+  aes(
+    x = Clade,
+    y = (as.numeric(Species_Specific_Cancer) / as.numeric(Individuals_Observed)) * 100,
+    color = Clade,
+    fill = Clade
+  )
+) + 
+  geom_boxplot(alpha = 0.5, outlier.shape = NA) +
+  geom_jitter(width = 0.2, height = 0, alpha = 0.7) +
+  scale_color_manual(values = clade_colors, drop = FALSE) +
+  scale_fill_manual(values = clade_colors, drop = FALSE) +
+  scale_y_continuous(labels = scales::percent_format(scale = 1), limits = c(0, 100)) +
+  labs(
+    x = "Clade",
+    y = "Cancer Prevalence (%)",
+    color = "Clade",
+    fill = "Clade"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.y = element_text(size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    legend.position = "top",
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 11),
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_line(color = "gray95")
+  )
+
+
+
+```
+
+
+
+
+
+# Figure 1 Full
+
+```{r}
+
+library(png)
+library(grid)
+library(magick)
+library(pdftools)
+
+
+# Read external SVGs at high density for crispness
+img1c  <- image_read("Downloads/Figure 1C.svg", density = 600)
+img1cb <- image_read("Downloads/Figure 1C (1).svg", density = 600)
+
+# Convert to cowplot objects
+grob1c  <- ggdraw() + draw_image(img1c)
+grob1cb <- ggdraw() + draw_image(img1cb)
+library(cowplot)
+# Combine the two images side by side (this will be your "C" panel)
+Figure1_C <- cowplot::plot_grid(
+  grob1c, grob1cb,
+  ncol = 2,
+  rel_widths = c(1, 1),
+  labels = NULL
+)
+
+
+# First make sure each individual plot has clean margins and settings
+pie_study_type <- pie_study_type_unique +
+  theme(
+    legend.position = "right",
+    plot.margin = margin(10, 10, 10, 10),
+    aspect.ratio = 1,
+    legend.key.size = unit(0.8, "lines"),
+    plot.background = element_rect(fill = "white", color = NA)
+  )
+
+pie_clade <- pie_clade_unique +
+  theme(
+    legend.position = "right",
+    plot.margin = margin(10, 10, 10, 10),
+    aspect.ratio = 1,
+    legend.key.size = unit(0.8, "lines"),
+    plot.background = element_rect(fill = "white", color = NA)
+  )
+
+
+
+# Ensure consistent plot margins
+pie_study_type <- pie_study_type_unique + 
+  theme(plot.margin = margin(0, 5, 0, 5))  # Reduced bottom margin
+
+pie_clade <- pie_clade_unique +
+  theme(plot.margin = margin(5, 5, 0, 5))   # Reduced bottom margin
+
+Figure1_E <- Figure1_E +
+  theme(plot.margin = margin(15, 15, 15, 10))  # Maintain left margin
+
+layout <- c(
+  area(1, 1, 1, 1),  # A
+  area(1, 2, 1, 2),  # B
+  area(2, 1, 2, 2),  # C (spans both cols)
+  area(3, 1, 3, 2)   # E (spans both cols)
+)
+
+
+Figure1_full <- (
+  wrap_elements(Figure1_C) /                           # A
+  (wrap_elements(pie_study_type) | wrap_elements(pie_clade)) /   # B + C
+  wrap_elements(Figure1_E)                              # E
+) +
+  plot_annotation(tag_levels = list(c("A", "B", "C", "D")))
+
+
+ggsave("Figure1_full_final_103n.png", plot = Figure1_full, width = 12, height = 11, dpi = 300, bg = "white")
+
+```
+
+
+
+
+
+# Cancer Classification
+
+## Coarse Classification
+
+```{r}
+
+carcinoma_terms <- c(
+  "Pigmented skin tumors", "Renal Tumor", "nephroblastoma",
+  "carcinoma", "adenocarcinoma", "hepatoma", "cholangiocarcinoma",
+  "hepatocellular", "mammary", "melanoma", "mesothelioma",
+  "papillary", "renal cell carcinoma", "transitional cell carcinoma",
+  "squamous cell carcinoma", "neuroendocrine carcinoma", "basal cell carcinoma",
+  "ductal carcinoma", "lobular carcinoma", "cystadenocarcinoma", "mucoepidermoid carcinoma",
+  "acinar cell carcinoma", "small cell carcinoma", "large cell carcinoma",
+  "clear cell carcinoma", "endometrial carcinoma", "gastric carcinoma",
+  "colorectal carcinoma", "esophageal carcinoma", "pancreatic carcinoma",
+  "prostate carcinoma", "ovarian carcinoma", "thyroid carcinoma",
+  "adrenal carcinoma", "nasopharyngeal carcinoma", "laryngeal carcinoma",
+  "lung carcinoma", "urothelial carcinoma", "mucinous carcinoma",
+  "endometrioid carcinoma", "hypernephroma", "breast cancer", "colon cancer",
+  "malignant basal cell carcinoma", "denocarcinoma", "meothelioma",
+  "hepatocholangiocarcinoma", "carcinomatosis", "bile duct carcinoma",
+  "bileduct carcinoma", "pulmonary adenomatosis", "malignant chromatophoroma",
+  "trichoblastic carcinoma", "chorioncarcinoma", "paget disease",
+  "Biliary ACA",  # Bile duct adenocarcinoma
+  "Hepatocarcioma",  # Hepatocellular carcinoma (fixed typo)
+  "malignant round cell tumor of the ovary",  # Neuroendocrine carcinoma
+  "Seminomas", "testicular seminoma", "malignant seminoma", "Seminoma testicle",  # Germ cell carcinomas
+  "ovarian dysgerminomas", "ovarian dysgerminoma", "Ovary Dysgerminoma", "Dysgerminoma",  # Germ cell carcinomas
+  "Malignant granulosa cell tumor", "Granulosa-cell tumor", "Ovary Granulosa Cell Tumor",  # Granulosa cell carcinoma
+  "Malignant basal-cell tumor", "Basal cell tumour",  # Basal cell carcinoma
+  "Squamous tumor of the stomach",  # Squamous cell carcinoma
+  "Renal pelvic transitional cell proliferation",  # Transitional cell carcinoma
+  "Thyroid Follicular cell",  # Follicular thyroid carcinoma
+  "Chorionepithelioma uterus",  # Choriocarcinoma
+  "hepatocarcinomas",  # Hepatocellular carcinoma
+  "neuroblastoma",  # Neuroendocrine origin
+  "intestinal", # Added
+  "gastric", # Added
+  "lung", # Added
+  "Digestive", # Added
+  "Colon & other intestine", # Added
+  "Gastrointestinal", # Added
+  "Colon Gastrointestinal", # Added
+  "Pancreatic Neuroendocrine Tumors", # Added
+  "liver", # Added
+  "duodenum", # Added
+  "jejunum", # Added
+  "bileducts", # Added
+  "oviduct adenocarcinom",
+  "carcinoid duodenal",
+  "hepatocarcinoma",
+  "squamous cell carcinom",
+  "nephroblastoma or renal carcinoma (hypernephroma)",
+  "carcinomatoid embryoma"
+)
+
+# Sarcoma terms (removed benign leiomyomas, added corrections)
+sarcoma_terms <- c(
+  "sarcoma", "liposarcoma", "osteosarcoma", "fibrosarcoma",
+  "rhabdomyosarcoma", "leiomyosarcoma", "angiosarcoma",
+  "chondrosarcoma", "spindle cell sarcoma", "myxosarcoma", "synovial sarcoma",
+  "pleomorphic sarcoma", "undifferentiated sarcoma", "ewing sarcoma",
+  "kaposi sarcoma", "malignant fibrous histiocytoma", "neurofibrosarcoma",
+  "alveolar soft part sarcoma", "clear cell sarcoma",
+  "desmoplastic small round cell tumor", "hemangiosarcoma", "lepidosarcoma",
+  "malignant nerve sheath tumour", "fibrosarcom", "haemangiosarcoma",
+  "gastrointestinal stromal tumor", "giant cell tumor of soft parts",
+  "peripheral nerve sheath tumor", "sarcoid tumors", "chordoma", "ctvt",
+  "hemangiopericytoma", "osteochosarcoma", "fibroleiomyosarcoma",
+  "lymphangiosarcoma", "malignant mesenchymoma", "myxofibrosarcoma",
+  "Papilliform mesotheliosarcomas",  # Mesothelial sarcoma
+  "Splenichemangiosarcoma",  # Hemangiosarcoma (fixed typo)
+  "Osteocarcinoma",  # Osteosarcoma
+  "Lymphatics Angioendothelioma",  # Angiosarcoma
+  "Fibriohistiocytoma",  # Malignant fibrous histiocytoma
+  "Endothelioma",  # Epithelioid sarcoma
+  "Uterineleiomyosarcoma",  # Leiomyosarcoma
+  "thoracic fibrohistiocytic neoplasm",  # Fibrohistiocytic sarcoma
+  "endometrial stromal tumor",  # Stromal sarcoma
+  "Inflammatory myofibroblastic tumor",
+  "adenosarcomas",
+  "soft tissue sarcomalymphoma",
+  "adenoleiomyosarcoma",
+  "adenosarcoma"
+)
+
+# Benign terms (added adenomas, leiomyomas)
+benign_terms <- c(
+  "melanophoroma", "chromatophoromas",
+  "benign", "adenoma", "fibroma", "lipoma", "hemangioma", "osteoma",
+  "chondroma", "schwannoma", "myofibroma", "teratoma", "cyst",
+  "hyperplasia", "hamartoma", "leiomyoma", "papilloma", "fibroadenoma",
+  "neurofibroma", "osteochondroma", "sebaceous adenoma", "hepatic adenoma",
+  "renal adenoma", "pituitary adenoma", "bile duct adenoma", "meningioma",
+  "trichoblastoma", "pheochromocytoma", "hepatocellular adenoma",
+  "cystadenoma", "nephrogenic adenoma", "chondroblastoma",
+  "sweat gland adenoma", "parathyroid adenoma", "thyroid adenoma",
+  "Myxoma", "Myxoma Skin", "Myxoma/myxofibroma", "Myxomas and myxofibroma",  # Benign myxoid tumors
+  "Cholangiomas", "Cholangioma",  # Bile duct adenomas
+  "Haemangiomas", "Splenic haemangioma",  # Hemangiomas
+  "Intracutaneous keratinizing epithelioma", "Intracutaneous keratinizing epitheliomas",  # Benign skin
+  "Pappilloma",  # Papilloma (fixed typo)
+  "Uterine angioleiomyoma",  # Leiomyoma
+  "Myelolipoma", "Splenic myelolipoma",  # Benign fatty tumors
+  "Trichoepithelioma", "richoepithelioma", "Pilomatricoma", "richofolliculoma",  # Hair follicle tumors
+  "Granular-cell tumor",  # Benign granular cell tumor
+  "Sebaceous gland epithelioma", "Melanocytoma", "Lymphangioma",  # Benign
+  "Elodontoma", "Osteochondromatous proliferation",  # Benign odontogenic/cartilaginous
+  "cutaneous papillomatosis", "Adenomatous polyps", "Hyperplastic inflammatory polyps",  # Benign proliferations
+  "Hibernoma", "Fibrolipoma",  # Benign fat tumors
+  "feather follicle epithelioma", "Feather folliculoma",  # Benign avian tumors
+  "Mediastinal ganglioneuroma",  # Benign nerve sheath tumor
+  "Pseudoneoplastic nodules"  # Non-neoplastic
+)
+
+# Lymphohematopoietic terms (expanded)
+lympho_terms <- c(
+  "lymphoma", "leukemia", "plasmacytoma", "myeloma", "lymphosarcoma",
+  "myelodysplastic syndrome", "thymoma", "mastocytoma", "histiocytosis",
+  "myeloproliferative", "hairy cell", "hodgkin", "non-hodgkin", "burkitt",
+  "multiple myeloma", "waldenstrom", "amyloidosis", "myelofibrosis",
+  "myelocytomas", "Myelocytomas",  # Myeloid neoplasms
+  "Lymphosacroma",  # Lymphosarcoma (fixed typo)
+  "Splenic T-cell lymphom",  # T-cell lymphoma (fixed typo)
+  "Mast cell tumor", "Disseminated mast cell tumor", "malignant cutaneous mast cell tumor",  # Mastocytosis
+  "Abdominal Anaplastic large cell",  # Anaplastic large cell lymphoma
+  "Bone Erythroleukemia",  # Erythroleukemia
+  "Malignant round cell tumour", "Round cell tumor",  # Lymphoma/leukemia
+  "Myelogenous leukaemia",  # Myeloid leukemia
+  "plasma cell tumor", "Plasma cell tumors", "plasmocytoma",  # Plasmacytoma
+  "histiocytomas", "Histiocytoma", "histiocytoma",  # Histiocytic neoplasms
+  "liver reticuloendotheliosis",  # Lymphoproliferative disorder,
+  "blastic",
+  "lymphoblastic", "lymphoblastic leukemia", "lymphoblastic lymphoma",
+  "lympho blastic"
+)
+# Build regex patterns
+carcinoma_pattern <- paste0("\\b", carcinoma_terms, "s?\\b", collapse = "|")
+sarcoma_pattern <- paste0("\\b", sarcoma_terms, "s?\\b", collapse = "|")
+benign_pattern <- paste0("\\b", benign_terms, "s?\\b", collapse = "|")
+lympho_pattern <- paste0("\\b", lympho_terms, "s?\\b", collapse = "|")
+
+
+classify_cancer <- function(cancer_type) {
+  clean_type <- tolower(str_trim(cancer_type))
+  category <- case_when(
+    # Prioritize lymphohematopoietic first if term matches both (e.g., 'lymphoma' vs 'sarcoma' in 'lymphosarcoma')
+    str_detect(clean_type, regex(lympho_pattern, ignore_case = TRUE)) ~ "lymphohematopoietic",
+    # Then check other malignant categories
+    str_detect(clean_type, regex(sarcoma_pattern, ignore_case = TRUE)) ~ "sarcoma",
+    str_detect(clean_type, regex(carcinoma_pattern, ignore_case = TRUE)) ~ "carcinoma",
+    # Check benign last among specific categories
+    str_detect(clean_type, regex(benign_pattern, ignore_case = TRUE)) ~ "benign",
+    TRUE ~ "other"
+  )
+  # Overrides (add more if needed)
+  final_category <- case_when(
+    str_detect(clean_type, regex("hepatoblastoma|nephroblastoma", ignore_case = TRUE)) ~ "other",
+    str_detect(clean_type, regex("sertoli", ignore_case = TRUE)) ~ "other",
+     # If a term is explicitly 'benign' but also matches a malignant pattern (e.g., benign mesothelioma), classify as benign.
+    str_detect(clean_type, "\\bbenign\\b") ~ "benign",
+    TRUE ~ category
+  )
+  return(final_category)
+}
+
+
+
+```
+
+
+
+
+
+* S3. define function for mattiuzzi categories to classify cancers into organ groups for hellinger distance calculations
+
+
+The organization of cancer types and their classification based on their origins and characteristics is critical for effective diagnosis and treatment strategies. The proposed condensation into broader categories appears logical, and the grouping of certain cancer types can significantly streamline classification. Let's assess the validity of these proposed groupings using evidence from prominent research in oncology.
+
+Breast Cancer: Breast cancer, predominantly derived from glandular tissue in the breast, remains a distinct class due to its unique pathophysiology and varied molecular subtypes, such as luminal A and triple-negative types (Khelf et al., 2020). Its significant incidence rates and biological behavior illustrate the necessity of maintaining this classification (Sung et al., 2021).
+
+Gynecologic Cancers: The classification of gynecologic cancers, which comprehensively encompasses cervical, ovarian, uterine, vaginal, and vulvar cancers, is supported both clinically and epidemiologically. Cervical cancer, heavily linked to human papillomavirus (HPV), is the fourth most diagnosed cancer in women (Bekampytė et al., 2022). Uterine (or endometrial) cancer similarly presents significant health burdens, making this grouping clinically relevant and advantageous for organized treatment paradigms (Ma et al., 2022; Ramachandran, 2022).
+
+Genitourinary Cancers: This categorization, which includes bladder, kidney, and prostate cancers, is well-established due to the related anatomical and functional contexts of these organs (Sung et al., 2021). Bladder cancer is one of the leading cancers affecting both men and women, necessitating distinct medical considerations (Pujani et al., 2012). The concept of genitourinary cancers correlates tightly with shared risk factors and treatment modalities, reinforcing the appropriateness of this grouping.
+
+Gastrointestinal Cancers: Encompassing colorectal, esophageal, stomach, liver, and pancreatic cancers, this classification is justified by shared embryonic origins and biochemical pathways involved in their oncogenesis (Markiewicz et al., 2023). The gastrointestinal tract's structural and functional continuity further supports grouping cancers affecting these organs under one classification as they often involve similar diagnostic and therapeutic approaches (Stefańska et al., 2014).
+
+Thoracic Cancers: Includes lung and esophageal cancers.
+
+Head and Neck Cancers: This grouping addresses the various cancers of the head and neck region except for the brain. This classification includes cancers such as oral cavity, salivary gland, and laryngeal cancers, effectively consolidating a diverse range of tumor types that share clinical characteristics and treatment protocols (Sung et al., 2021).
+
+Hematologic (Blood) Cancers: Combining leukemia and lymphoma is justified by their shared characteristics involving blood-forming cells and lymphatic tissues (Cheishvili et al., 2015). The clinical management of these malignancies often intersects, given their systemic nature and treatment approaches that involve chemotherapy and immunotherapy (Sung et al., 2021).
+
+Skin Cancers: The classification into melanoma and non-melanoma skin cancers captures the vast diversity in skin malignancies. Non-melanoma skin cancers, primarily basal cell carcinoma and squamous cell carcinoma, are prevalent globally due to environmental exposure risks "Relationship between Human Herpes Virus Type 6 and Childhood T-Cell Leukemia-Lymphoma" (2022) and require distinct management strategies (Ahmadipour et al., 2024).
+
+Endocrine Cancers: Grouping thyroid and adrenal cancers under endocrine cancers is sensible as they originate from the same tissue type, influencing similar hormonal pathways (Ratushny et al., 2012). The integration of these diseases reflects the specialized endocrinological focus necessary for their treatment.
+
+Soft Tissue: This category allows for the identification of rare and aggressive tumor types, supporting specialized diagnostic and therapeutic strategies (Saggioro et al., 2020; Abeshouse et al., 2017).
+
+Bone Tissue
+
+In summary, the proposed categorizations not only reflect conventional understanding but also harmonize with current research and clinical practices within oncology. The classifications merge anatomical and physiological reasoning with contemporary epidemiological data, resulting in a systematic and clinically relevant framework.
+
+## Fine-Classifcation function
+
+```{r}
+classify_mattiuzzi <- function(cancer_type, clade = NA) {
+  # Clean and standardize input
+  clean_type <- tolower(str_trim(cancer_type)) %>%
+    str_replace_all(";|,|\\.", " ") %>%  # Remove punctuation
+    str_replace_all("\\s+", " ") %>%     # Normalize whitespace
+    str_replace("meothelioma", "mesothelioma") %>%
+    str_replace("adrencortical", "adrenocortical") %>%
+    str_replace("lympho\\s?blastic", "lymphoblastic") %>%
+    str_replace("carcinomatoid", "carcinoma") %>%
+    str_replace("dftd", "devil facial tumor") %>%
+    str_replace("t.?cell", "tcell")
+  
+  # Hematopoietic/Lymphoid classification - EXPANDED
+  hem_lymph <- case_when(
+    # Leukemia patterns
+    str_detect(clean_type, regex(
+      "myeloblastoma|leukemi|erythroleuk|myelogenous|leukaemia|myeloid|leucosis|myelocytomas|lymphoblastic|hemic",
+      ignore_case = TRUE
+    )) ~ "Leukemia",
+    
+    # Lymphoma patterns - SIGNIFICANTLY EXPANDED
+    str_detect(clean_type, regex(
+      "splen|spleen|lymphoma|lymphom|lymphosarcoma|mixed.?cell lymphoma|hodgkin|burkitt|non.?hodgkin|myeloma|mastocytoma|mast cell tumor|histiocytosis|plasmacytoma|plasmocytoma|amyloidosis|waldenstrom|myeloproliferative|myelofibrosis|round cell tumor|malignant round cell|tumour|lymphosacroma|thymoma|splenic t.?cell lymphom|abdominal anaplastic large cell|disseminated mast cell tumor|hairy cell|histiocytoma|histiocytomas|plasma cell tumor|plasma cell tumors|liver reticuloendotheliosis|lymphoreticular|reticuloendotheliosis|t.?cell|b.?cell|lymphoblastic|plasmacytoid|lymph nodes|lymphoblastic|reticuloendothelial",
+      ignore_case = TRUE
+    )) ~ "Lymphoma",
+    
+    TRUE ~ NA_character_
+  )
+  if (!is.na(hem_lymph)) return(hem_lymph)
+
+  # UPDATED ORGAN PATTERNS - EXPANDED COVERAGE
+  organ_map <- list(
+    Breast = "breast|mammary|scirrhous|ductal",
+     Stomach = "stomach|gastric|abdominal|ventriculus|gastrointestinal|pylorus|esophag|esophageal|tegmental",
+    Colon = "colo(n|r|rect)|intestinal|bowel|gut|duoden|jejun|ile(al|um)|cecum|cecal|appendix|enteric|rectal|rectum|anal|anus|mesentery|cloac|ileocecocolic|cecocolic|ampulla of vater",
+    Kidney = "kidney|renal|neph|urothelial|bladder|ureter|urinary|transitional|urogenital",
+    Liver = "liver|hepat|bile|gallbladder|cholangi|bileduct|biliary",
+    Lung = "lung|pulmon|bronch|alveolar|pleura|mesotheli|respir|trachea|nasal|nose|sinus|lepidic",
+    Pancreas = "pancrea|islet|proventric|salivary|parotid",
+    Uteri = "uter|ovar|oviduct|vagina|cervi|endometr|fimbria|placenta|granulos|theca|steroid|luteoma",
+    Brain = "brain|cerebral|forebrain|glio|mening|neuro|astrocyto|cerebell|schwann|ependym|neurilemm|peripheral nerve sheath|pituitary|pineal",
+    Bone = "bone|oste(o|)|chondro|ewing|jaw|maxill|mandib|skeletal|odontogenic|ameloblastoma|chordoma|craniofacial",
+    Skin = "skin|cutaneous|dermal|melan|squamous|epiderm|basal.?cell|tricho|sebace|papill|keratoacanth|acanthoma|feather|follicul|chromatophoroma|iridophoroma|erythrophoroma|pigment.?cell|pilomatricoma|ceruminous|adnexal|uropygial|lip|cheek|devil facial tumor|equine sarcoid|feet",
+    Soft_Tissue = "sarcoma|lipoma|fibro|leiomyo|rhabdo|angio|histio|mesenchym|soft.?tissue|spindle|myxoid|endothelioma|hemangi|lymphang|nerve.?sheath|perivascular|hibernoma|granular.?cell|heart.?base|myoma|giant.?cell|sarcoid|desmoid|gist|stromal|chemodectoma",
+    Reproductive = "testi|semin|leydig|teratoma|germ|gonad|sex.?cord|sertoli|theca|embryonal|prostat|scrotal|penile|epididym|interstitial.?cell|coelomic",
+    Endocrine_Cancers = "endocrine|thyroid|parathyroid|adrenal|adrenocortical|pheochromocytoma|paraganglioma|pituitary|pineal|islet.?cell|c.?cell|medullary|ultimobranch|apocrine|eccrine|sweat.?gland|cortical"
+  )
+
+  # Check organ patterns with priority
+  for (organ in names(organ_map)) {
+    pattern <- organ_map[[organ]]
+    if (str_detect(clean_type, regex(pattern, ignore_case = TRUE))) {
+      return(str_replace_all(organ, "_", " "))
+    }
+  }
+
+  # Clade-specific handling
+  if (!is.na(clade)) {
+    clade_spec <- case_when(
+      clade %in% c("Aves") ~ case_when(
+        str_detect(clean_type, "proventric|gizzard") ~ "Stomach",
+        str_detect(clean_type, "uropygial|feather") ~ "Skin",
+        TRUE ~ NA_character_
+      ),
+      clade %in% c("Reptilia") & str_detect(clean_type, "scale") ~ "Skin",
+      TRUE ~ NA_character_
+    )
+    if (!is.na(clade_spec)) return(clade_spec)
+  }
+
+  # Specific term mappings for problematic cases
+  rare_terms <- c(
+    "poroma" = "Skin",
+    "basosquamous" = "Skin",
+    "chromophobe" = "Kidney",
+    "cystadenofibroma" = "Uteri",
+    "hibernoma" = "Soft_Tissue",
+    "perianal" = "Reproductive",
+    "preputial" = "Reproductive",
+    "transmissible venereal" = "Reproductive",
+    "elodontoma" = "Bone",
+    "ceruminous" = "Skin",
+    "minimally invasive" = "Lung",
+    "carcinomatosis" = "Other",
+    "metastatic" = "Other",
+    "unknown origin" = "Other",
+    "undifferentiated" = "Other",
+    "unspecified" = "Other",
+    "not otherwise specified" = "Other",
+    "unclassified" = "Other"
+  )
+  
+  for (term in names(rare_terms)) {
+    if (str_detect(clean_type, regex(term, ignore_case = TRUE))) {
+      return(rare_terms[term])
+    }
+  }
+
+  # Final fallback
+  "Other"
+}
+```
+
+
+
+
+# Classification data prep 
+> s1. Classifcation cancer organ type from the Mattiuzzi paper, Subclass 1 variable should be added
+> s2. Long format variable for sarcoma/carcinoma/lymph variable to be added aswell
+
+> s3. Then once you have the complete data, calculate hellinger distance between cancer
+type organ distribution between clades
+
+
+
+s1. 
+Bladder, Breast, Colon, Esophagus, Kidney, Leukemia, Liver, Lung, Lymphoma, Other, Uteri, Pancreas, Prostate, Rectum, Stomach, Thyroid
+
+
+## Data: Prep Classification Data
+```{R}
+selected_cols_df <- final_cancer_types_df %>%
+  dplyr::select( Clade, NCBI_vector, Titles, Common_Name, Taxonomic_Group, Cancer_Types)
+
+# 3. Unnest Cancer Types
+unnested_cancers_df_dist <- selected_cols_df %>%
+  mutate(Cancer_Types = as.character(Cancer_Types), # Ensure character type
+         Cancer_Types = ifelse(is.na(Cancer_Types), "", Cancer_Types)) %>% # Handle potential NAs
+  mutate(cancer_list = strsplit(Cancer_Types, ",\\s*|\\s+and\\s+"))%>% # Split string
+  unnest(cancer_list) %>% # Create new rows
+  mutate(original_term = str_trim(cancer_list)) %>% # Clean whitespace
+  mutate(original_term = tolower(original_term)) %>% # Convert to lowercase
+  filter(nzchar(original_term)) %>% # Remove empty rows resulting from split 
+  select(-Cancer_Types)
+
+
+
+
+
+
+```
+
+
+
+## Final Classified Data
+
+```{r}
+
+# prep data for classification
+
+
+# --- Step A: Preprocess Cancer Terms ---
+unnested_full_df <- final_cancer_types_df %>%
+  mutate(Cancer_Types = as.character(Cancer_Types),
+         Cancer_Types = ifelse(is.na(Cancer_Types), "", Cancer_Types)) %>%
+  mutate(cancer_list = strsplit(Cancer_Types, ",\\s*|\\s+and\\s+")) %>%
+  unnest(cancer_list) %>%
+  mutate(cancer_term = str_trim(cancer_list),
+         cancer_term = tolower(cancer_term)) %>%
+  filter(nzchar(cancer_term))
+
+# --- Step B: Classify Cancer Terms ---
+cancer_classified_df <- unnested_full_df %>%
+  mutate(
+    histology_category = map_chr(cancer_term, classify_cancer),
+    mattiuzzi_category = map2_chr(cancer_term, Clade, classify_mattiuzzi)
+  )
+
+
+
+## Classification
+table(cancer_classified_df$histology_category)
+table(cancer_classified_df$mattiuzzi_category)
+
+#write.csv(cancer_classified_df, "cancer_classified_data_tax10.csv", row.names = FALSE)
+
+unique_species <- cancer_classified_df %>%
+  dplyr::distinct(NCBI_vector, Common_Name)
+
+```
+
+
+## Signed Log p-value
+
+```{r}
+
+#  Compute Signed Log P-values
+get_signed_logp <- function(animal_counts, human_ref_probs) {
+  results <- list()
+  valid_cancers <- intersect(names(animal_counts), names(human_ref_probs))
+
+  for(clade in animal_counts$Taxonomic_Group) {
+    observed <- animal_counts %>%
+      filter(Taxonomic_Group == clade) %>%
+      select(all_of(valid_cancers)) %>%
+      as.numeric()
+
+    total <- sum(observed)
+    # Important: Decide if clades with total=0 should be included with LogP=0 or skipped
+    # Skipping them means they won't appear in the heatmap.
+    # Including them (e.g., assigning LogP=0) might be better for a full picture.
+    # Let's assign LogP = 0 for all cancer types if total is 0 for now.
+    if(total == 0) {
+       # Handle clades with zero total counts - assign LogP = 0 for all types
+       results[[clade]] <- tibble(
+         Taxonomic_Group = clade,
+         Cancer_Type = valid_cancers,
+         LogP = 0 # Assign 0 LogP, implying no significant difference
+       )
+       next # Skip binomial tests
+    }
+
+    p_values <- numeric(length(valid_cancers))
+    signs <- numeric(length(valid_cancers))
+
+    for(i in seq_along(valid_cancers)) {
+      cancer <- valid_cancers[i]
+      obs <- observed[i]
+      human_p <- human_ref_probs[cancer]
+
+      # Skip test if human prob is invalid or if obs is NA
+      if(is.na(human_p) || human_p <= 0 || human_p >= 1 || is.na(obs)) {
+        p_values[i] <- 1 # Assign non-significant p-value
+        signs[i] <- 0    # Assign neutral sign
+        next
+      }
+
+      # Determine direction for binomial test
+      expected_prob <- human_p
+      observed_prob <- obs / total
+
+      # Handle cases where obs/total equals human_p -> p=1, sign=0
+      if (abs(observed_prob - expected_prob) < .Machine$double.eps^0.5) {
+           p_values[i] <- 1
+           signs[i] <- 0
+           next
+      }
+
+      if(observed_prob > expected_prob) {
+        # Overrepresented: Test P(X >= obs)
+        test <- tryCatch(binom.test(obs, total, p = human_p, alternative = "greater"),
+                         error = function(e) list(p.value = 1)) # Handle potential errors
+        signs[i] <- 1
+      } else {
+        # Underrepresented: Test P(X <= obs)
+         test <- tryCatch(binom.test(obs, total, p = human_p, alternative = "less"),
+                          error = function(e) list(p.value = 1)) # Handle potential errors
+        signs[i] <- -1
+      }
+       p_values[i] <- test$p.value
+    }
+
+    # Calculate signed log p-value (add pseudocount for log10)
+    # Note: A small p-value means large -log10(p), so significance increases with magnitude
+    signed_logp <- signs * (-log10(p_values + 1e-16)) # Added pseudocount
+
+     # Handle potential Inf/-Inf if p-value was exactly 0 despite pseudocount (unlikely)
+     signed_logp[!is.finite(signed_logp)] <- signs[!is.finite(signed_logp)] * 16 # Assign large finite value
+
+    results[[clade]] <- tibble(
+      Taxonomic_Group = clade,
+      Cancer_Type = valid_cancers,
+      LogP = signed_logp
+    )
+  }
+  bind_rows(results)
+}
+
+```
+
+
+## Assign Cancer distribution based on literature
+
+```{r}
+
+human_cancer_freq <- tibble(
+  Taxonomic_Group = "Human",
+  Bone        = 0.002,  # 0.2%
+  Brain       = 0.01,   # 1.0%
+  Breast      = 0.15,   # 13.0%
+  Colon       = 0.09,     # Part of GI, unknown individual %
+  `Endocrine Cancers` = 0.03,   # 3.0%
+  Kidney      = 0.04,     # Part of GU, unknown individual %
+  Leukemia    = 0.03,     # Part of Hematologic (5% total shared with Lymphoma)
+  Liver       = 0.02,     # Part of GI, unknown individual %
+  Lung        = 0.13,     # Part of Thoracic (14% total with esophagus)
+  Lymphoma    = 0.05,     # Part of Hematologic (5% total shared with Leukemia)
+  Pancreas    = 0.027,     # Part of GI, unknown individual %
+  Reproductive= 0.06,   # 6.0%
+  Skin        = 0.05,   # 5.0%
+  `Soft Tissue` = 0.01,   # 1.0%
+  Stomach     = 0.013,     # Part of GI
+  Uteri       = 0.03      # Part of Reproductive
+) %>%
+  mutate(
+    Other = 1 - rowSums(across(where(is.numeric)), na.rm = TRUE)  # fills in the rest
+  )
+
+
+# other prop
+
+
+# New Mice
+mice_cancer_freq <- tibble(
+  Taxonomic_Group = "Mice",
+  Bone        = 0.004,  # Bones & joints: 0.4%
+  Brain       = 0.039,  # Brain & nervous system: 3.9%
+  Breast      = 0.194,  # Breast: 19.4%
+  Colon       = 0.108,  # Colon & other intestine: 10.8%
+  `Endocrine Cancers` = 0.061,  # Endocrine system: 6.1%
+  Kidney      = 0.004,  # Kidney & renal pelvis: 0.4%
+  Leukemia    = 0.083,  # Lymphohematopoietic split: assume ~45% leukemia
+  Liver       = 0.044,  # Liver & bile duct: 4.4%
+  Lung        = 0.157,  # Lung & other respiratory: 15.7%
+  Lymphoma    = 0.083,  # Lymphohematopoietic split: assume ~45% lymphoma
+  Pancreas    = 0.036,  # Pancreas: 3.6%
+  Reproductive= 0.017,  # Ovary (0.8%) + Uterus/cervix (0.9%)
+  Skin        = 0.035,  # Skin: 3.5%
+  `Soft Tissue` = 0.042, # Soft tissue incl. heart: 4.2%
+  Stomach     = 0.022,  # Stomach: 2.2%
+  Uteri       = 0.009   # Uterus & cervix only: 0.9%
+) %>%
+  mutate(Other = 1 - rowSums(across(where(is.numeric))))
+##
+
+# New cat
+
+cat_cancer_freq <- tibble(
+  Taxonomic_Group = "Cat",
+  Bone        = 0.018,   # Skeletal tumours: 1.83% (n=336/18,375)
+  Brain       = 0.011,    # Neural neoplasia: 1.07% (n=197/18,375)
+  Breast      = 0.085,    # Female sexual organs: 8.51% (n=1,564), mostly mammary
+  Colon       = 0.04,     # Adjusted: Part of gastrointestinal tract (7.47% total)
+  `Endocrine Cancers` = 0.018,  # Endocrine glands: 1.84% (n=339)
+  Kidney      = 0.014,    # Part of urinary tract (1.26%) + abdominal cavity (1.4%)
+  Leukemia    = 0.018,    # Part of haemopoietic system (1.79%)
+  Liver       = 0.04,     # Liver not explicitly listed; kept near original
+  Lung        = 0.067,    # Respiratory system: 6.66% (n=1,223)
+  Lymphoma    = 0.212,    # Lymphoid tumours: 21.28% (n=3,911)
+  Pancreas    = 0.01,     # Likely part of "other tumours"
+  Reproductive= 0.015,    # Female sexual organs already counted; adjusted down
+  Skin        = 0.155,    # Skin: 27.05% (n=4,970) - includes SCC, melanoma (1.9%)
+  `Soft Tissue` = 0.190,  # Connective tissue: 19.04% (n=3,498) + mesenchymal tumours
+  Stomach     = 0.03,     # Part of gastrointestinal tract (7.47% total)
+  Uteri       = 0.01      # Included in female sexual organs
+) %>% 
+  mutate(Other = 1 - rowSums(across(where(is.numeric))))
+
+
+
+
+## New Dog
+
+dog_cancer_freq <- tibble(
+  Taxonomic_Group = "Dog",
+  Bone        = 0.012,   # Osteosarcoma: 1.24% (n=842/67,943)
+  Brain       = 0.01,     # No direct data; retained from original
+  Breast      = 0.15,    # Mammary gland tumors: 0.22% (n=148/67,943)
+  Colon       = 0.03,     # Part of GI tract (no explicit data; reduced from original)
+  `Endocrine Cancers` = 0.005, # Estimated from "other" categories
+  Kidney      = 0.01,     # No explicit data; adjusted down
+  Leukemia    = 0.006,    # Haemopoietic system subset: ~0.56% (n=380 lymphoma-related)
+  Liver       = 0.005,    # Liver tumors: 0.018% (n=12/67,943 image data)
+  Lung        = 0.03,     # Respiratory system not explicitly quantified; adjusted
+  Lymphoma    = 0.043,    # 4.35% (n=2,955)
+  Pancreas    = 0.01,     # No data; retained
+  Reproductive= 0.001,    # Genital tract: 0.056% (n=38/67,943)
+  Skin        = 0.129,    # Total skin tumors: ~12.86% (MCT + melanoma + fibrosarcoma + SCC)
+  `Soft Tissue` = 0.064,  # Fibrosarcoma (3.40%) + hemangiosarcoma (2.80%) + muscle/soft tissue (0.2%)
+  Stomach     = 0.02,     # No explicit data; reduced from original
+  Uteri       = 0.01      # Included in reproductive
+) %>% 
+  mutate(Other = 1 - rowSums(across(where(is.numeric))))
+```
+
+## Calculate probabilities
+
+```{r}
+# Create probability table of cancer types by Clade (EXCLUDING INVERTEBRATES)
+
+
+animal_prob <- cancer_classified_df %>%
+  filter(mattiuzzi_category != "Other",
+         histology_category != "benign",
+         Clade != "Invertebrates") %>%
+  group_by(Taxonomic_Group, mattiuzzi_category) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(Taxonomic_Group) %>%
+  mutate(prop = n / sum(n)) %>%
+  select(-n) %>%
+  pivot_wider(
+    names_from = mattiuzzi_category,
+    values_from = prop,
+    values_fill = 0
+  ) %>%
+  na.omit()
+
+# Align All Reference Data with Animal Data Columns
+align_reference_data <- function(ref_data) {
+  ref_data %>%
+    select(any_of(names(animal_prob))) %>%
+    mutate(across(-Taxonomic_Group, ~ ifelse(is.na(.x), 0, .x)))
+}
+
+human_cancer_freq <- align_reference_data(human_cancer_freq)
+mice_cancer_freq <- align_reference_data(mice_cancer_freq)
+dog_cancer_freq <- align_reference_data(dog_cancer_freq)
+cat_cancer_freq <- align_reference_data(cat_cancer_freq)
+
+# Combine Datasets
+combined_prob <- rbind(
+  animal_prob, 
+  human_cancer_freq, 
+  mice_cancer_freq, 
+  dog_cancer_freq, 
+  cat_cancer_freq
+) %>% 
+  # Ensure no duplicate taxonomic groups
+  distinct(Taxonomic_Group, .keep_all = TRUE)
+
+
+# Convert to Matrix
+# Corrected normalization and pseudocount steps
+clade_matrix <- combined_prob %>%
+  na.omit() %>%
+  column_to_rownames("Taxonomic_Group") %>%
+  as.matrix()
+
+# Add pseudocounts BEFORE normalization
+#clade_matrix <- clade_matrix + 1e-5 
+clade_matrix_normalized <- clade_matrix / rowSums(clade_matrix)
+
+```
+
+
+
+
+
+
+# Figure 2
+
+
+## Figure 2A Enriched
+
+
+```{r}
+# Define clade levels and colors
+clade_levels <- c("Fish", "Amphibian", "Reptile", "Bird", "Mammal", "Invertebrates")
+clade_colors <- c(
+  "Fish" = "darkblue",
+  "Amphibian" = "#e7298a", 
+  "Reptile" = "darkred",
+  "Bird" = "#d95f02",
+  "Mammal" = "#1b9e77",
+  "Invertebrates" = "#8c564b"
+)
+
+# Process data
+plot_data_faceted_bar <- final_cancer_types_df %>%
+  filter(!is.na(case_report_enriched_group)) %>%
+  separate_rows(case_report_enriched_group, sep = ",") %>%
+  mutate(case_report_enriched_group = str_trim(case_report_enriched_group)) %>%
+  filter(case_report_enriched_group != "Unassigned") %>%
+  # Pivot prevalence vs case reports
+  pivot_longer(
+    cols = c(Prevalence_study, Case_report),
+    names_to = "Study_Type_Raw",
+    values_to = "Is_Present"
+  ) %>%
+  filter(Is_Present == 1) %>%
+  mutate(
+    Study_Type = case_when(
+      Study_Type_Raw == "Prevalence_study" ~ "Prevalence Report",
+      Study_Type_Raw == "Case_report" ~ "Case Report",
+      TRUE ~ Study_Type_Raw
+    )
+  ) %>%
+  group_by(Clade, case_report_enriched_group, Study_Type) %>%
+  summarise(Count = n(), .groups = "drop") %>%
+  filter(Count > 1) %>%
+  # Calculate total counts for ordering
+  group_by(Clade, case_report_enriched_group) %>%
+  mutate(Total_Count = sum(Count)) %>%
+  ungroup() %>%
+  mutate(
+    Clade = factor(Clade, levels = clade_levels),
+    Study_Type = factor(Study_Type, levels = c("Prevalence Report", "Case Report"))
+  )
+
+# --- Custom biological ordering scheme ---
+custom_group_order <- c(
+  # --- Fish ---
+  "Actinopterygii",
+  "Euteleosteomorpha",
+  "Ovalentaria",
+  "Eupercaria",
+  "Chondrichthyes",
+  "Selachii",
+  "Galeomorphii",
+  
+  # --- Reptiles ---
+  "Lepidosauria",
+  "Episquamata",
+  "Henophidia",
+  "Pythonidae",
+  "Elapidae",
+  "Elapinae",
+  "Viperinae",
+  "Iguania",
+  "Testudinata",
+  "Cryptodira",
+  "Durocryptodira",
+  "Testudinoidea",
+  
+  # --- Birds ---
+  "Dinosauria",
+  "Neognathae",
+  "Neoaves",
+  "Telluraves",
+  "Australaves",
+  "Psittaciformes",
+  "Psittacidae",
+  "Passeriformes",
+  "Passeroidea",
+  "Galloanserae",
+  "Anseriformes",
+  
+  # --- Mammals (adjusted order) ---
+  "Dasyuromorphia",
+  "Whippomorpha",
+  "Cetacea",
+  "Odontoceti",
+  "Delphinidae",
+  "Strepsirrhini",
+  # -- invert
+  "Protostomia",
+  "Spiralia"
+)
+
+# Append any missing groups at the end (e.g. Invertebrates)
+all_groups <- unique(plot_data_faceted_bar$case_report_enriched_group)
+missing_groups <- setdiff(all_groups, custom_group_order)
+final_group_order <- c(custom_group_order, missing_groups)
+
+# Apply ordering
+plot_data_faceted_bar <- plot_data_faceted_bar %>%
+  mutate(
+    case_report_enriched_group = factor(case_report_enriched_group, levels = final_group_order)
+  )
+
+# Create plot
+figure2a_biological <- ggplot(plot_data_faceted_bar, aes(
+    x = case_report_enriched_group,
+    y = Count,
+    fill = Clade,
+    alpha = Study_Type
+  )) +
+  geom_col(color = "grey50", size = 0.2, width = 0.8) +
+  facet_grid(~Clade, scales = "free_x", space = "free_x") +
+  scale_alpha_manual(
+    name = "Study Type",
+    values = c("Prevalence Report" = 0.6, "Case Report" = 1.0),
+    labels = c("Prevalence Report", "Case Report")
+  ) +
+  scale_fill_manual(values = clade_colors, guide = "none") +
+  labs(
+    x = "Taxonomic Group (Biological Order)",
+    y = "Number of Studies"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7),
+    axis.title.x = element_blank(),
+    strip.text = element_text(face = "bold", size = 10),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.y = element_blank(),
+    legend.position = "top",
+    panel.spacing.x = unit(1, "lines"),
+    strip.clip = "off",
+    plot.margin = margin(t = 20, r = 15, b = 10, l = 15)
+  )
+
+# Display the plot
+figure2a_biological
+```
+
+
+## 2B Enriched
+```{r}
+# ----------------------------
+# 1) Define clade order and colors
+# ----------------------------
+clade_levels <- c("Fish", "Amphibian", "Reptile", "Bird", "Mammal", "Invertebrates")
+clade_colors <- c(
+  "Fish" = "darkblue",
+  "Amphibian" = "#e7298a", 
+  "Reptile" = "darkred",
+  "Bird" = "#d95f02",
+  "Mammal" = "#1b9e77",
+  "Invertebrates" = "#8c564b"
+)
+
+# ----------------------------
+# 2) Define per-clade group ordering (matches Figure 2A)
+# ----------------------------
+clade_group_order <- list(
+  Fish = c("Actinopterygii","Euteleosteomorpha","Ovalentaria","Eupercaria",
+           "Chondrichthyes","Selachii","Galeomorphii"),
+  Amphibian = character(0),
+  Reptile = c("Lepidosauria","Episquamata","Henophidia","Pythonidae","Elapidae","Elapinae",
+              "Viperinae","Iguania","Testudinata","Cryptodira","Durocryptodira","Testudinoidea"),
+  Bird = c("Dinosauria","Neognathae","Neoaves","Telluraves","Australaves",
+           "Psittaciformes","Psittacidae","Passeriformes","Passeroidea",
+           "Galloanserae","Anseriformes"),
+  Mammal = c(  "Dasyuromorphia",
+  "Whippomorpha",
+  "Cetacea",
+  "Odontoceti",
+  "Delphinidae",
+  "Strepsirrhini"),
+  Invertebrates = c("Protostomia","Spiralia")
+)
+
+# Flatten for full global group order (optional)
+final_group_order <- unlist(clade_group_order, use.names = FALSE)
+
+# ----------------------------
+# 3) Process data
+# ----------------------------
+sum_cancers_enriched <- final_cancer_types_df %>%
+  filter(!is.na(case_report_enriched_group)) %>%
+  separate_rows(case_report_enriched_group, sep = ",") %>%
+  mutate(case_report_enriched_group = str_trim(case_report_enriched_group)) %>%
+  filter(case_report_enriched_group != "Unassigned") %>%
+  pivot_longer(
+    cols = c(Case_report, Prevalence_study),
+    names_to = "Study_Type",
+    values_to = "Is_Present"
+  ) %>%
+  filter(Is_Present == 1) %>%
+  mutate(
+    Study_Type = recode(Study_Type,
+                        "Case_report" = "Case Report",
+                        "Prevalence_study" = "Prevalence Report"),
+    Cancer_Count = coalesce(suppressWarnings(as.numeric(Species_Specific_Cancer)), 1) # default 1 if missing
+  ) %>%
+  group_by(Clade, case_report_enriched_group, Study_Type) %>%
+  summarise(Total_Cancer_Instances = sum(Cancer_Count, na.rm = TRUE), .groups = "drop")
+# ----------------------------
+# 4) Ensure all groups per clade are included (even zeros)
+# ----------------------------
+per_clade_complete <- lapply(names(clade_group_order), function(cl) {
+  groups <- clade_group_order[[cl]]
+  if(length(groups) == 0) return(NULL)
+  
+  # build all combinations of Study_Type x groups
+  grid <- expand.grid(
+    Clade = cl,
+    case_report_enriched_group = groups,
+    Study_Type = c("Prevalence Report","Case Report"),
+    stringsAsFactors = FALSE
+  )
+  
+  # join with real data
+  grid <- left_join(grid, sum_cancers_enriched, 
+                    by = c("Clade", "case_report_enriched_group", "Study_Type")) %>%
+    mutate(
+      Total_Cancer_Instances = coalesce(Total_Cancer_Instances, 0)
+    )
+  
+  return(grid)
+}) %>%
+  bind_rows() %>%
+  mutate(
+    Clade = factor(Clade, levels = clade_levels),
+    Study_Type = factor(Study_Type, levels = c("Prevalence Report","Case Report"))
+  )
+
+# Apply per-clade factor levels for x-axis
+per_clade_complete <- per_clade_complete %>%
+  rowwise() %>%
+  mutate(case_report_enriched_group = factor(case_report_enriched_group,
+                                             levels = clade_group_order[[Clade]])) %>%
+  ungroup()
+
+# ----------------------------
+# 5) Plot Figure 2B
+# ----------------------------
+Figure_2b_enriched <- ggplot(per_clade_complete,
+                             aes(x = case_report_enriched_group,
+                                 y = Total_Cancer_Instances,
+                                 fill = Clade,
+                                 alpha = Study_Type)) +
+  geom_col(position = "stack", color = "grey50", linewidth = 0.1, width = 0.8) +
+  scale_fill_manual(values = clade_colors, guide = "none") +
+  scale_alpha_manual(
+    name = "Study Type",
+    values = c("Prevalence Report" = 0.65, "Case Report" = 1.0)
+  ) +
+  labs(
+    x = "Taxonomic Group (Biological Order matching Figure 2A)",
+    y = "Total Cancer Instances Reported"
+  ) +
+  facet_grid(~Clade, scales = "free_x", space = "free_x") +
+  theme_minimal(base_size = 10) +
+  theme(
+    strip.text.x = element_blank(),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 7),
+    axis.title.x = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position = "top",
+    legend.box = "horizontal",
+    strip.text = element_text(face = "bold"),
+    panel.spacing.x = unit(1, "lines"),
+    strip.clip = "off",
+    plot.margin = margin(t = 20, r = 15, b = 10, l = 15)
+  )
+
+# Display plot
+print(Figure_2b_enriched)
+```
+
+
+## 2C FINAL Alt tax
+
+```{r}
+# Required packages
+
+# Create a function that produces Figure 2C using an ALT grouping column
+create_figure2C_alt <- function(df,
+                                alt_col = "tax_group_alt20",
+                                min_species = 1,       # keep groups with >= this many distinct species
+                                min_total_count = 1,   # rows with total < this will be removed
+                                human_ref = human_cancer_freq # must be defined in env
+) {
+  # Basic checks
+  if (!alt_col %in% colnames(df)) stop("alt_col not found in dataframe: ", alt_col)
+  if (!exists("get_signed_logp")) stop("get_signed_logp() not found in environment.")
+  if (is.null(human_ref) || nrow(human_ref) == 0) stop("human_ref (human_cancer_freq) appears empty.")
+  
+  # --- 0. Diagnostics: assignment rates ---
+  assignment_tbl <- df %>%
+    mutate(alt_group = as.character(!!rlang::sym(alt_col))) %>%
+    summarise(
+      n_rows = n(),
+      n_assigned = sum(!is.na(alt_group) & alt_group != "Unassigned"),
+      n_unassigned = sum(is.na(alt_group) | alt_group == "Unassigned")
+    )
+  message("Rows: ", assignment_tbl$n_rows,
+          "  Assigned: ", assignment_tbl$n_assigned,
+          "  Unassigned: ", assignment_tbl$n_unassigned)
+  
+  # --- 1. Summarize groups ---
+  group_summary <- df %>%
+    mutate(alt_group = as.character(!!rlang::sym(alt_col))) %>%
+    filter(!is.na(alt_group), alt_group != "Unassigned") %>%
+    group_by(alt_group, Clade) %>%
+    summarise(
+      Total_Studies = n(),
+      Case_Reports = sum(Case_report, na.rm = TRUE),
+      Prevalence_Studies = sum(Prevalence_study, na.rm = TRUE),
+      Total_Species = n_distinct(Common_Name),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(Total_Studies))
+  
+  message("Unique groups available: ", n_distinct(group_summary$alt_group))
+  if (nrow(group_summary) == 0) stop("No groups available after filtering for non-NA/non-Unassigned alt groups.")
+  
+  # --- 2. Select groups by species threshold (or use all if min_species = 1) ---
+  selected_groups <- group_summary %>%
+    filter(Total_Species >= min_species) %>%
+    pull(alt_group) %>%
+    unique()
+  message("Groups selected (Total_Species >= ", min_species, "): ", length(selected_groups))
+  if (length(selected_groups) == 0) stop("No groups meet the min_species threshold (", min_species, ").")
+  
+  # --- 3. helper to process case vs prevalence data ---
+  process_cancer_data_alt <- function(df_in, alt_col_sym, study_type_var, groups_keep) {
+    df_in %>%
+      mutate(alt_group = as.character(!!rlang::sym(alt_col_sym))) %>%
+      filter(!is.na(alt_group), alt_group != "Unassigned", alt_group %in% groups_keep) %>%
+      filter(!!rlang::sym(study_type_var) == 1) %>%
+      select(Clade, NCBI_vector, Common_Name, alt_group, Cancer_Types) %>%
+      mutate(
+        Cancer_Types = as.character(Cancer_Types),
+        Cancer_Types = ifelse(is.na(Cancer_Types), "", Cancer_Types),
+        cancer_list = str_split(Cancer_Types, ",\\s*|\\s+and\\s+")
+      ) %>%
+      unnest(cancer_list) %>%
+      mutate(
+        original_term = str_trim(cancer_list),
+        original_term = tolower(original_term)
+      ) %>%
+      filter(nchar(original_term) > 0) %>%
+      # classification helpers assumed present in environment
+      mutate(
+        histology_category = map_chr(original_term, classify_cancer),
+        mattiuzzi_category = map2_chr(original_term, Clade, classify_mattiuzzi)
+      ) %>%
+      filter(mattiuzzi_category != "Other",
+             histology_category != "Benign") %>%
+      group_by(alt_group, mattiuzzi_category) %>%
+      summarise(n = n(), .groups = "drop") %>%
+      mutate(n = ifelse(is.na(n), 0L, as.integer(n))) %>%
+      pivot_wider(names_from = mattiuzzi_category, values_from = n, values_fill = 0) %>%
+      rename(Taxonomic_Group = alt_group)
+  }
+  
+  # --- 4. Build counts for Case and Prevalence ---
+  animal_counts_case <- process_cancer_data_alt(df, alt_col, "Case_report", selected_groups)
+  animal_counts_prev <- process_cancer_data_alt(df, alt_col, "Prevalence_study", selected_groups)
+  
+  # apply minimum total count filter
+  animal_counts_case <- animal_counts_case %>%
+    mutate(total = rowSums(select(., -Taxonomic_Group), na.rm = TRUE)) %>%
+    filter(total >= min_total_count) %>%
+    select(-total)
+  animal_counts_prev <- animal_counts_prev %>%
+    mutate(total = rowSums(select(., -Taxonomic_Group), na.rm = TRUE)) %>%
+    filter(total >= min_total_count) %>%
+    select(-total)
+  
+  # ensure common groups between both datasets
+  common_groups <- intersect(animal_counts_case$Taxonomic_Group, animal_counts_prev$Taxonomic_Group)
+  message("Common groups present in BOTH case & prevalence: ", length(common_groups))
+  if (length(common_groups) == 0) stop("No common groups between case & prevalence after filtering.")
+  
+  animal_counts_case <- animal_counts_case %>% filter(Taxonomic_Group %in% common_groups)
+  animal_counts_prev <- animal_counts_prev %>% filter(Taxonomic_Group %in% common_groups)
+  
+  # --- 5. Align cancer types with human reference ---
+  valid_cancer_types_case <- colnames(animal_counts_case)[-1]
+  valid_cancer_types_prev <- colnames(animal_counts_prev)[-1]
+  common_cancer_types <- intersect(valid_cancer_types_case, valid_cancer_types_prev)
+  common_cancer_types <- intersect(common_cancer_types, names(human_ref))
+  
+  if (length(common_cancer_types) == 0) stop("No overlapping cancer types between case, prevalence and human reference.")
+  
+  human_ref_probs_aligned <- as.numeric(human_ref[1, common_cancer_types])
+  names(human_ref_probs_aligned) <- common_cancer_types
+  
+  animal_counts_case_aligned <- animal_counts_case %>% select(Taxonomic_Group, all_of(common_cancer_types))
+  animal_counts_prev_aligned <- animal_counts_prev %>% select(Taxonomic_Group, all_of(common_cancer_types))
+  
+  # --- 6. compute signed log-p values (assumes get_signed_logp returns data.frame with Taxonomic_Group, Cancer_Type, LogP) ---
+  signed_logp_case_df <- get_signed_logp(animal_counts_case_aligned, human_ref_probs_aligned)
+  signed_logp_prev_df <- get_signed_logp(animal_counts_prev_aligned, human_ref_probs_aligned)
+  
+  # --- 7. combine for plotting ---
+  comparison_plot_data <- signed_logp_case_df %>%
+    rename(LogP_Case = LogP) %>%
+    inner_join(
+      signed_logp_prev_df %>% rename(LogP_Prev = LogP),
+      by = c("Taxonomic_Group", "Cancer_Type")
+    ) %>%
+    left_join(
+      df %>%
+        mutate(alt_group = as.character(!!rlang::sym(alt_col))) %>%
+        filter(!is.na(alt_group), alt_group != "Unassigned") %>%
+        distinct(alt_group, Clade) %>%
+        rename(Taxonomic_Group = alt_group),
+      by = "Taxonomic_Group"
+    ) %>%
+    rename(Clade_Category = Clade)
+  
+  # --- color palettes (you can adapt) ---
+  clade_colors <- c(
+    Fish = "darkblue",
+    Amphibian = "#e7298a",
+    Reptile = "darkred",
+    Bird = "#d95f02",
+    Mammal = "#1b9e77"
+  )
+  cancer_colors_palette <- c(
+    "#1F77B4","#FF7F0E","#2CA02C","#9467BD","#8C564B","#E377C2","#17BECF",
+    "#BCBD22","#D62728","#7F7F7F","#386CB0","#F781BF","#A65628","#66A61E",
+    "#E6AB02","#6A3D9A"
+  )
+  cancer_types <- unique(comparison_plot_data$Cancer_Type)
+  cancer_colors <- setNames(rep(cancer_colors_palette, length.out = length(cancer_types)), cancer_types)
+  
+  # --- significance threshold ---
+  sig_threshold_logp <- -log10(0.05)
+  
+  # --- label selection logic (same as your original method) ---
+  comparison_plot_data <- comparison_plot_data %>%
+    mutate(
+      Label_Condition = (LogP_Case > sig_threshold_logp & LogP_Prev > sig_threshold_logp) |
+                        (LogP_Case < -sig_threshold_logp & LogP_Prev < -sig_threshold_logp)
+    )
+  
+  top_left_point <- comparison_plot_data %>%
+    filter(LogP_Case < -sig_threshold_logp, LogP_Prev > sig_threshold_logp) %>%
+    arrange(LogP_Case, desc(LogP_Prev)) %>%
+    slice(1)
+  bottom_right_point <- comparison_plot_data %>%
+    filter(LogP_Case > sig_threshold_logp, LogP_Prev < -sig_threshold_logp) %>%
+    arrange(desc(LogP_Case), LogP_Prev) %>%
+    slice(1)
+  
+  label_data <- comparison_plot_data %>%
+    filter(Label_Condition) %>%
+    bind_rows(top_left_point, bottom_right_point) %>%
+    distinct()
+  
+  # --- 8. scatter plot ---
+  scatter_plot <- ggplot(comparison_plot_data, aes(x = LogP_Case, y = LogP_Prev, color = Cancer_Type)) +
+    geom_point(size = 2, alpha = 0.85) +
+    geom_vline(xintercept = c(-sig_threshold_logp, sig_threshold_logp), linetype = "dashed", color = "red", alpha = 0.5) +
+    geom_hline(yintercept = c(-sig_threshold_logp, sig_threshold_logp), linetype = "dashed", color = "red", alpha = 0.5) +
+    labs(
+      x = expression("Signed " * -log[10](italic(P)) * " (Case Reports)"),
+      y = expression("Signed " * -log[10](italic(P)) * " (Prevalence Reports)"),
+      color = "Cancer Type",
+      title = paste0("Figure 2C (alt grouping: ", alt_col, ")")
+    ) +
+    scale_color_manual(values = cancer_colors) +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "bottom", plot.title = element_text(face = "bold")) +
+    theme(axis.text.x = element_text(angle = 70, hjust = 1, size = 10),
+          strip.text = element_text(face = "bold", size = 10))
+  
+  # add labels (comment/uncomment depending on clutter)
+  # scatter_plot <- scatter_plot +
+  #   geom_text_repel(
+  #     data = label_data,
+  #     aes(x = LogP_Case, y = LogP_Prev, label = Cancer_Type),
+  #     color = "black",
+  #     size = 3,
+  #     box.padding = 0.4,
+  #     point.padding = 0.6,
+  #     max.overlaps = Inf,
+  #     segment.color = "grey70",
+  #     inherit.aes = FALSE
+  #   )
+  
+  # Return a list (plot + data + summaries) so you can inspect
+  list(
+    plot = scatter_plot,
+    comparison_data = comparison_plot_data,
+    group_summary = group_summary,
+    selected_groups = selected_groups
+  )
+}
+
+# ---------------------------
+# Example: run for both alt20 and alt10, then inspect & print
+# ---------------------------
+res20 <- create_figure2C_alt(final_cancer_types_df, alt_col = "tax_group_alt20", min_species = 0)
+print(res20$plot)
+
+res10 <- create_figure2C_alt(final_cancer_types_df, alt_col = "tax_group_alt10", min_species = 0)
+print(res10$plot)
+
+res10$comparison_data
+
+# Quick diagnostics to help you choose
+cat("alt20: groups =", length(res20$selected_groups), "   alt10: groups =", length(res10$selected_groups), "\n")
+head(res20$group_summary)
+head(res10$group_summary)
+```
+
+
+
+
+## Figure 2 Full
+
+```{r}
+
+# Figure 1A12
+
+#### Figure 2
+figure2a <- figure2a_biological + 
+  theme(
+    title = element_text(), # Ensure title is proper element
+    plot.title = element_text(), # If using titles
+    legend.title = element_text() # If using legend titles
+  )
+
+# Repeat for other plots if needed
+Figure_2b <- Figure_2b_enriched + 
+  theme(
+    title = element_text(),
+    plot.title = element_text()
+  )
+
+Figure2_C <- res10$plot + 
+  theme(
+    title = element_text(),
+    plot.title = element_blank()
+  )
+
+Figure_2_full <- figure2a / Figure_2b_enriched / Figure2_C +
+  plot_layout(ncol = 1, heights = c(1, 1, 1.5)) +
+  plot_annotation(tag_levels = list(c("A", "B", "C"))) &
+  theme(
+    plot.tag = element_text(size = 12, face = "bold"),
+    plot.margin = margin(10, 15, 10, 15)  # Consistent margins
+  )
+
+
+ggsave("figure2_full_final_103.png", Figure_2_full,
+       width = 9,
+       height = 12.5,
+       dpi = 350,
+       bg = "white")
+```
+
+
+# Figure 3 Final
+
+
+
+
+## Prep fig 3 data
+
+```{r}
+
+
+tumor_long_df <- final_cancer_types_df %>%
+  separate_rows(Cancer_Types, sep = ",\\s*") %>%
+  mutate(tumor_class = classify_cancer(Cancer_Types))
+
+study_filter_coarse <- tumor_long_df %>%
+  group_by(Author,Year, Titles) %>%
+  summarise(
+    Cancer_Types = paste(Cancer_Types, collapse = ", "),  # Keep for downstream
+    total_tumors_study = n(),
+    other_count_study = sum(tumor_class == "other", na.rm = TRUE),
+    prop_other_study = other_count_study / total_tumors_study,
+    .groups = "drop"
+  ) #%>%
+  #filter(prop_other_study < 0.4)
+
+
+final_cancer_types_df_filtered_kept_new <- final_cancer_types_df %>%
+  inner_join(study_filter_coarse %>% select(Author, Year, Titles), by = c("Author", "Year", "Titles"))
+
+
+final_cancer_types_df_filtered_kept_new <- final_cancer_types_df_filtered_kept_new %>%
+  mutate(
+    Taxonomic_Group = case_when(
+      grepl("jamaicensis", Common_Name, ignore.case = TRUE) ~ "Chiroptera",
+      grepl("hognose", Common_Name, ignore.case = TRUE) ~ "Colubridae",
+      grepl("galago", Common_Name, ignore.case = TRUE) ~ "Strepsirrhini",
+      grepl("galagos", Common_Name, ignore.case = TRUE) ~ "Strepsirrhini",
+      TRUE ~ Taxonomic_Group
+    )
+  ) %>%
+  mutate(Clade = case_when(
+  Taxonomic_Group %in% c("Strepsirrhini", "Chiroptera") ~ "Mammal",
+  Taxonomic_Group == "Colubridae" ~ "Reptile",
+  TRUE ~ Clade
+))
+names(final_cancer_types_df_filtered_kept_new)
+final_cancer_types_df_with_counts_new <- final_cancer_types_df_filtered_kept_new %>%
+  mutate(
+    cancer_list = strsplit(Cancer_Types, ",\\s*"),
+    category_counts = purrr::map(cancer_list, ~ {
+      counts <- table(classify_cancer(.x))
+      complete_counts <- tibble(
+        sarcoma = 0L,
+        carcinoma = 0L,
+        benign = 0L,
+        lymphohematopoietic = 0L,
+        other = 0L
+      )
+      for (cat in names(counts)) {
+        complete_counts[[cat]] <- counts[[cat]]
+      }
+      complete_counts
+    })
+  ) %>%
+  unnest_wider(category_counts) %>%
+  select(-cancer_list)
+
+
+# Long format again, but from the filtered dataset
+clade_ratios_new <- final_cancer_types_df_with_counts_new %>%
+  group_by(Taxonomic_Group, Clade) %>%
+  summarise(
+    total_sarcoma = sum(sarcoma, na.rm = TRUE),
+    total_carcinoma = sum(carcinoma, na.rm = TRUE),
+    total_lymphohematopoietic = sum(lymphohematopoietic, na.rm = TRUE),
+    total_benign = sum(benign, na.rm = TRUE),
+    total_other = sum(other, na.rm = TRUE),
+    total_cancers = sum(sarcoma, carcinoma, lymphohematopoietic, na.rm = TRUE), 
+    total_cancers_inc_benign = total_sarcoma + total_carcinoma + 
+                                total_lymphohematopoietic + total_benign + total_other,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    carcinoma_proportion = total_carcinoma / total_cancers,
+    carcinoma_proportion_full = total_carcinoma / total_cancers_inc_benign
+  ) %>%
+  filter(Taxonomic_Group != "Invertebrates" & 
+         Taxonomic_Group != "Other")
+
+
+
+summary_df_new <- final_cancer_types_df_filtered_kept_new %>%
+  filter(Prevalence_study == 1) %>%
+   filter(!is.na(Individuals_Observed)) %>%
+  group_by(Clade, Taxonomic_Group) %>%
+  summarise(
+    individuals_at_risk_per_species = sum(as.numeric(Individuals_Observed), na.rm = TRUE),
+    individuals_with_growths_per_species = sum(as.numeric(Species_Specific_Cancer), na.rm = TRUE),
+    species_level_percentage = if_else(
+      individuals_at_risk_per_species == 0,
+      0,
+      (individuals_with_growths_per_species / individuals_at_risk_per_species) * 100
+    ),
+    .groups = "drop"
+  ) %>%   filter(Taxonomic_Group != "Invertebrates" & 
+         Taxonomic_Group != "Other")
+  
+
+
+
+# Weighted mean per group
+clade_prevalence_wt_new <- summary_df_new %>%
+  group_by(Taxonomic_Group, Clade) %>%
+  summarise(
+    mean_prevalence = weighted.mean(species_level_percentage, individuals_at_risk_per_species, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Unweighted mean
+prevalence_per_entry_df <- final_cancer_types_df_filtered_kept_new %>%
+  filter(Prevalence_study == 1, !is.na(Individuals_Observed), Individuals_Observed > 0) %>%
+  mutate(
+    prevalence_per_individual_entry = (as.numeric(Species_Specific_Cancer) / as.numeric(Individuals_Observed)) * 100
+  )
+
+clade_prevalence_unweighted_individual_entries <- prevalence_per_entry_df %>%
+  group_by(Taxonomic_Group, Clade) %>%
+  summarise(
+    mean_prevalence = mean(prevalence_per_individual_entry, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+
+
+
+## Figure 3A alt tax group
+
+```{r}
+# -----------------------------------------
+# Step 0: manual Clade assignment for alt10
+# -----------------------------------------
+alt10_clade_map <- tibble(
+  tax_group_alt10 = c("Anguimorpha","Anseriformes","Anura","Boinae","Bovidae","Canidae","Cebidae",
+                      "Cercopithecinae","Chiroptera","Colubrinae","Crotalus","Dasyuromorphia",
+                      "Delphinidae","Elapinae","Eupercaria","Felidae","Galeomorphii","Hystricomorpha",
+                      "Iguania","Macropodidae","Musteloidea","Ovalentaria","Passeroidea","Perissodactyla",
+                      "Phasianidae","Pinnipedia","Psittacidae","Pythonidae","Spiralia","Strepsirrhini",
+                      "Testudinoidea","Viperinae"),
+  Clade_correct = c("Reptile","Bird","Amphibian","Reptile","Mammal","Mammal","Mammal",
+                    "Mammal","Mammal","Reptile","Reptile","Mammal","Mammal","Reptile","Fish",
+                    "Mammal","Fish","Mammal","Reptile","Mammal","Mammal","Fish","Bird","Mammal",
+                    "Bird","Mammal","Bird","Reptile","Invertebrates","Mammal","Reptile","Reptile")
+)
+
+# -----------------------------------------
+# Step 1: all groups excluding Unassigned
+# -----------------------------------------
+all_groups <- final_cancer_types_df %>%
+  filter(!is.na(tax_group_alt10), tax_group_alt10 != "Unassigned") %>%
+  distinct(tax_group_alt10) %>%
+  left_join(alt10_clade_map, by = "tax_group_alt10")
+
+# -----------------------------------------
+# Step 2: sarcoma counts per group
+# -----------------------------------------
+sarcoma_counts <- final_cancer_types_df %>%
+  filter(!is.na(tax_group_alt10), tax_group_alt10 != "Unassigned") %>%
+  mutate(
+    cancer_list = str_split(Cancer_Types, ",\\s*|\\s+and\\s+"),
+    tumor_class = map(cancer_list, ~ map_chr(., classify_cancer))
+  ) %>%
+  unnest(c(cancer_list, tumor_class)) %>%
+  mutate(original_term = str_trim(tolower(cancer_list))) %>%
+  filter(nchar(original_term) > 0) %>%
+  group_by(tax_group_alt10, tumor_class) %>%  # temporarily ignore Clade
+  summarise(count = n(), .groups = "drop") %>%
+  group_by(tax_group_alt10) %>%
+  mutate(
+    total_malignant = sum(count[tumor_class %in% c("sarcoma","carcinoma","lymphohematopoietic")]),
+    proportion = ifelse(total_malignant > 0, count / total_malignant * 100, 0)
+  ) %>%
+  filter(tumor_class == "sarcoma") %>%
+  ungroup() %>%
+  select(tax_group_alt10, proportion)
+
+# -----------------------------------------
+# Step 3: merge with all_groups to include 0s
+# -----------------------------------------
+sarcoma_data_complete <- all_groups %>%
+  left_join(sarcoma_counts, by = "tax_group_alt10") %>%
+  mutate(proportion = coalesce(proportion, 0))
+
+# -----------------------------------------
+# Step 4: define clade order
+# -----------------------------------------
+clade_order <- c("Fish","Amphibian","Reptile","Bird","Mammal","Invertebrates")
+
+# -----------------------------------------
+# Step 5: explicit tax group ordering
+# -----------------------------------------
+ordered_levels <- sarcoma_data_complete %>%
+  mutate(Clade_correct = factor(Clade_correct, levels = clade_order)) %>%
+  group_by(Clade_correct) %>%
+  arrange(desc(proportion), .by_group = TRUE) %>%
+  ungroup() %>%
+  pull(tax_group_alt10) %>%
+  unique()
+
+sarcoma_data_complete <- sarcoma_data_complete %>%
+  mutate(
+    tax_group_alt10 = factor(tax_group_alt10, levels = ordered_levels),
+    Clade_correct = factor(Clade_correct, levels = clade_order)
+  )
+
+# -----------------------------------------
+# Step 6: plot
+# -----------------------------------------
+sarc_ordered_scatter = ggplot(sarcoma_data_complete, aes(
+  x = proportion,
+  y = fct_rev(tax_group_alt10),
+  fill = Clade_correct
+)) +
+  geom_col() +
+  scale_fill_manual(values = clade_colors, name = "Clade") +
+  labs(
+    x = "Sarcoma (%)",
+    y = "Taxonomic Group"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    text = element_text(family = "Arial"),
+    axis.title = element_text(size = 11, color = "black"),
+    axis.text = element_text(size = 11, color = "black"),
+    legend.text = element_text(size = 11),
+    legend.title = element_text(size = 11)
+  )
+sarc_ordered_scatter
+
+```
+
+## Figure 3B
+
+
+```{r}
+
+# --- Create a simple comparison data frame ---
+
+sarcoma_comparison_df <- tibble::tibble(
+  Population = factor(c( "Human Children", "Human Adults"),
+                      levels = c("Human Children", "Human Adults")),
+  Avg_Sarcoma_Percent = c( 20, 0.8)  # midpoint or best estimates from your notes
+)
+
+# --- Plot the data ---
+sarcoma_plot_pub <- ggplot(sarcoma_comparison_df, aes(y = Population, x = Avg_Sarcoma_Percent)) +
+  geom_col(width = 0.6, fill = "#708090") +
+  labs(
+    #title = "Average Sarcoma Proportion by Group",
+    x = "Average Sarcoma Proportion (%)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(size = 14, face = "bold", hjust = 0.5),
+    axis.text.x = element_text(size = 11),
+    axis.title.x = element_text(size = 11),
+    axis.title.y = element_text(size = 11),
+    axis.text.y = element_text(size = 11),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+# Display the plot
+print(sarcoma_plot_pub)
+
+```
+
+
+## Figure 3C Alt 10 tax FINAL
+
+
+```{r}
+# -----------------------------------------
+# Figure 4B: stacked malignant cancer types by alt10
+# -----------------------------------------
+
+clade_colors <- c(
+  Fish = "darkblue",
+  Amphibian = "#e7298a", 
+  Reptile = "darkred",
+  Bird = "#d95f02",
+  Mammal = "#1b9e77",
+  Inver = "#8c564b"
+)
+
+# Step 0: manual Clade assignment for alt10
+alt10_clade_map <- tibble(
+  tax_group_alt10 = c("Anguimorpha","Anseriformes","Anura","Boinae","Bovidae","Canidae","Cebidae",
+                      "Cercopithecinae","Chiroptera","Colubrinae","Crotalus","Dasyuromorphia",
+                      "Delphinidae","Elapinae","Eupercaria","Felidae","Galeomorphii","Hystricomorpha",
+                      "Iguania","Macropodidae","Musteloidea","Ovalentaria","Passeroidea","Perissodactyla",
+                      "Phasianidae","Pinnipedia","Psittacidae","Pythonidae","Spiralia","Strepsirrhini",
+                      "Testudinoidea","Viperinae"),
+  Clade_correct = c("Reptile","Bird","Amphibian","Reptile","Mammal","Mammal","Mammal",
+                    "Mammal","Mammal","Reptile","Reptile","Mammal","Mammal","Reptile","Fish",
+                    "Mammal","Fish","Mammal","Reptile","Mammal","Mammal","Fish","Bird","Mammal",
+                    "Bird","Mammal","Bird","Reptile","Invertebrates","Mammal","Reptile","Reptile")
+)
+
+# Step 1: all groups excluding Unassigned
+all_groups <- final_cancer_types_df %>%
+  filter(!is.na(tax_group_alt10), tax_group_alt10 != "Unassigned") %>%
+  distinct(tax_group_alt10) %>%
+  left_join(alt10_clade_map, by = "tax_group_alt10") %>%
+  mutate(Clade_plot = recode(Clade_correct, "Invertebrates" = "Inver"))
+
+# Step 2: counts per tumor type
+stacked_counts <- final_cancer_types_df %>%
+  filter(!is.na(tax_group_alt10), tax_group_alt10 != "Unassigned") %>%
+  mutate(
+    cancer_list = str_split(Cancer_Types, ",\\s*|\\s+and\\s+"),
+    tumor_class = map(cancer_list, ~ map_chr(., classify_cancer))
+  ) %>%
+  unnest(c(cancer_list, tumor_class)) %>%
+  mutate(original_term = str_trim(tolower(cancer_list))) %>%
+  filter(nchar(original_term) > 0) %>%
+  filter(tumor_class %in% c("sarcoma","carcinoma","lymphohematopoietic")) %>%
+  group_by(tax_group_alt10, tumor_class) %>%
+  summarise(count = n(), .groups = "drop")
+
+# Step 3: merge to include 0 counts for missing tumor types
+stacked_data <- all_groups %>%
+  crossing(tibble(tumor_class = c("sarcoma","carcinoma","lymphohematopoietic"))) %>%
+  left_join(stacked_counts, by = c("tax_group_alt10","tumor_class")) %>%
+  mutate(count = coalesce(count, 0)) %>%
+  group_by(tax_group_alt10) %>%
+  mutate(total = sum(count),
+         percentage = ifelse(total > 0, count / total * 100, 0)) %>%
+  ungroup() %>%
+  # identify carcinoma percentage for ordering
+  group_by(tax_group_alt10) %>%
+  mutate(carcinoma_pct = percentage[tumor_class == "carcinoma"]) %>%
+  ungroup() %>%
+  mutate(
+    Clade_plot = factor(Clade_plot, levels = c("Fish","Amphibian","Reptile","Bird","Mammal","Inver")),
+    tax_group_alt10 = fct_reorder(tax_group_alt10, carcinoma_pct, .desc = TRUE)  # sort by carcinoma %
+  )
+
+
+# Step 4: plot
+malig_cancers_selected <- ggplot(stacked_data, aes(
+  x = tax_group_alt10,
+  y = percentage,
+  fill = tumor_class
+)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(
+    values = c(
+      carcinoma = "#1F78B4",
+      lymphohematopoietic = "#FF7F00",
+      sarcoma = "#984EA3"
+    ),
+    labels = c("Carcinoma", "Lymphohematopoietic", "Sarcoma"),
+    name = "Cancer Type"
+  ) +
+  labs(
+    x = "Taxonomic Group",
+    y = "Proportion of Malignant Cancers (%)"
+  ) +
+  theme_minimal(base_size = 11) +
+   theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "right",
+    plot.margin = margin(t = 15, r = 10, b = 30, l = 10), # <-- Increase the bottom margin (b)
+    strip.text = element_text(size = 10, margin = margin(b = 5, t = 5), angle = 80)
+  ) +
+  facet_grid(~ Clade_plot, scales = "free_x", space = "free_x")
+
+
+print(malig_cancers_selected)
+```
+
+
+# Figure 3 Full
+
+```{r}
+
+# Clean inset appearance
+sarcoma_plot_pub <- sarcoma_plot_pub +
+  theme(
+    panel.grid = element_blank(),
+    axis.title = element_blank(),
+    axis.text = element_text(size = 8),
+    plot.background = element_blank(),
+    panel.background = element_blank(),
+    legend.position = "none",
+    plot.margin = margin(0, 0, 0, 0)
+  )
+
+# Base plots
+plots <- list(
+  sarc_ordered_scatter + theme(axis.title.x = element_blank()),
+  malig_cancers_selected + theme(axis.title.y = element_text(margin = margin(r = 5)))
+)
+
+# Overlay inset (will become Figure 4B)
+overlay_plot <- plots[[1]] +
+  inset_element(
+    sarcoma_plot_pub,
+    left = 0.60, bottom = 0.08, right = 0.90, top = 0.38,
+    align_to = "plot"
+  )
+
+Figure4 = wrap_plots(overlay_plot / malig_cancers_selected) + plot_annotation(tag_levels = 'A')
+sarcoma_plot_pub
+
+ggsave("Figure3_origin_manuscript.png", Figure4, width = 12, height = 11, bg = "white")
+
+
+
+```
+
+
