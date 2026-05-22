@@ -107,8 +107,9 @@ write.csv(final_cancer_types_df, "Downloads/cancer_origin_with_taxgr.csv", row.n
 
 ```
 
-# READ SUBMISSION DATA WITH TAX10 GROUPING
+# Final Data for Analysis
 ```{r}
+
 final_cancer_types_df = read.csv("cancer_origin_with_taxgr.csv")
 
 ```
@@ -264,7 +265,11 @@ summary_stats
 
 ## Figure 1A
 
+## Studies were counted from Excel Sheet
+
 ```{r}
+
+
 
 # Study data for case report and prev data
 study_summary_unique <- data.frame(
@@ -419,14 +424,14 @@ pie_clade_unique <- ggplot(pie_data_unique_clade, aes(x = "", y = Proportion, fi
 ```
 
 
-## Figure 1E
+## Figure 1D
 
 
 ```{r}
 
 # Define the desired clade order
 clade_order <- c("Fish", "Amphibian", "Reptile", "Bird", "Mammal")
-
+table(final_cancer_types_df$Taxonomic_Group)
 # Filter and prepare the data
 summary_df2 <- final_cancer_types_df %>%
   mutate(
@@ -491,7 +496,7 @@ clade_order <- c("Fish", "Amphibian", "Reptile", "Bird", "Mammal")
 summary_df2 <- final_cancer_types_df %>%
   mutate(
     # Make sure Clade is labeled correctly
-    Clade = ifelse(Taxonomic_Group == "Feliformia", "Mammal", Clade),
+    Clade = ifelse(tax_group_alt10 == "Feliformia", "Mammal", Clade),
     Clade = factor(Clade, levels = clade_order)
   ) %>%
   filter(
@@ -500,7 +505,7 @@ summary_df2 <- final_cancer_types_df %>%
     !is.na(Individuals_Observed),
     !is.na(Clade)   # filter on Clade, not Taxonomic_Group
   )
-
+table(summary_df2$tax_group_alt10)
 # Plot by Clade (not Taxonomic_Group)
 Figure1_E <- ggplot(
   summary_df2,
@@ -538,7 +543,80 @@ Figure1_E <- ggplot(
 ```
 
 
+# Update Figure 1D: we use new grouping alt group 10 and we filter >10 obs
 
+
+```{r}
+# Define clade colors (only for the five vertebrate clades)
+clade_colors <- c(
+  Fish = "darkblue",
+  Amphibian = "#e7298a",
+  Reptile = "darkred",
+  Bird = "#d95f02",
+  Mammal = "#1b9e77"
+)
+
+# Filter data: prevalence studies, at least 10 individuals observed, 
+# Clade one of the five, AND tax_group_alt10 is not missing/Unassigned 
+# (i.e., belongs to a group with >=10 species each having >=1 tumor)
+prevalence_data <- final_cancer_types_df %>%
+  filter(
+    Prevalence_study == 1,
+    !is.na(Species_Specific_Cancer),
+    !is.na(Individuals_Observed),
+    !is.na(Clade),
+    Individuals_Observed >= 10,
+    Clade %in% c("Fish", "Amphibian", "Reptile", "Bird", "Mammal"),
+    !is.na(tax_group_alt10),               # <-- NEW: only groups with sufficient species
+    tax_group_alt10 != "Unassigned"        # <-- NEW: exclude groups below threshold
+  ) %>%
+  mutate(
+    prevalence_pct = (as.numeric(Species_Specific_Cancer) / as.numeric(Individuals_Observed)) * 100,
+    Clade = factor(Clade, levels = c("Fish", "Amphibian", "Reptile", "Bird", "Mammal"))
+  )
+
+table(prevalence_data$tax_group_alt10)
+
+# Create boxplot with jittered points (this is Figure 1D)
+Figure1_D <- ggplot(
+  prevalence_data,
+  aes(x = Clade, y = prevalence_pct, color = Clade, fill = Clade)
+) +
+  geom_boxplot(alpha = 0.5, outlier.shape = NA) +
+  geom_jitter(width = 0.2, height = 0, alpha = 0.7) +
+  scale_color_manual(values = clade_colors, drop = FALSE) +
+  scale_fill_manual(values = clade_colors, drop = FALSE) +
+  scale_y_continuous(labels = scales::percent_format(scale = 1), limits = c(0, 100)) +
+  labs(x = "Clade", y = "Cancer Prevalence (%)", color = "Clade", fill = "Clade") +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.y = element_text(size = 11),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 11),
+    legend.position = "top",
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 11),
+    panel.grid.major = element_line(color = "gray90"),
+    panel.grid.minor = element_line(color = "gray95")
+  )
+
+print(Figure1_D)
+ggsave("Figure1_D.tif", plot = Figure1_D, device = "tiff", dpi = 300, width = 8, height = 6, units = "in")
+
+
+# Explicitly use dplyr::count
+dplyr::count(prevalence_data, Clade, tax_group_alt10, sort = TRUE)
+
+# Or to see actual species names per group:
+species_per_group <- prevalence_data %>%
+  group_by(Clade, tax_group_alt10) %>%
+  summarise(
+    species_list = paste(unique(Common_Name), collapse = ", "),
+    n_species = n_distinct(Common_Name),
+    .groups = "drop"
+  )
+
+print(species_per_group, n = 50)
+```
 
 
 # Figure 1 Full
@@ -596,7 +674,7 @@ pie_study_type <- pie_study_type_unique +
 pie_clade <- pie_clade_unique +
   theme(plot.margin = margin(5, 5, 0, 5))   # Reduced bottom margin
 
-Figure1_E <- Figure1_E +
+Figure1_D <- Figure1_D +
   theme(plot.margin = margin(15, 15, 15, 10))  # Maintain left margin
 
 layout <- c(
@@ -610,15 +688,14 @@ layout <- c(
 Figure1_full <- (
   wrap_elements(Figure1_C) /                           # A
   (wrap_elements(pie_study_type) | wrap_elements(pie_clade)) /   # B + C
-  wrap_elements(Figure1_E)                              # E
+  wrap_elements(Figure1_D)                              # E
 ) +
   plot_annotation(tag_levels = list(c("A", "B", "C", "D")))
 
 
-ggsave("Figure1_full_final_103n.png", plot = Figure1_full, width = 12, height = 11, dpi = 300, bg = "white")
+ggsave("Figure1_full_final_Apr8.tiff", plot = Figure1_full, width = 12, height = 11, dpi = 300, bg = "white")
 
 ```
-
 
 
 
